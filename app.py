@@ -55,14 +55,16 @@ PAGES = ["beranda", "tanya", "cara", "tentang"]
 NAV_LABELS = {"beranda": "Beranda", "tanya": "Tanya hukum", "cara": "Cara kerja", "tentang": "Tentang & evaluasi"}
 
 DISCLAIMER_SHORT = (
-    "Jawaban ini informasi hukum umum sebagai panduan awal, bukan patokan utama. Untuk penjelasan "
-    "lengkap, baca artikel rujukannya. Aturan bisa berubah (KUHP baru berlaku 2 Januari 2026, "
-    "sedangkan dataset terakhir diperbarui Agustus 2024)."
+    "Informasi hukum umum, bukan nasihat hukum. Data artikel sampai Agustus 2024, jadi aturan yang lebih baru "
+    "(termasuk KUHP baru) belum tentu tercakup. Baca artikel rujukan di atas untuk memastikan."
 )
 DISCLAIMER_SEARCH = (
-    "Ini informasi hukum umum, bukan nasihat hukum. Artikel dipilih otomatis dan belum tentu "
-    "sesuai keadaan Anda. Aturan bisa berubah (KUHP baru berlaku 2 Januari 2026, sedangkan "
-    "dataset terakhir diperbarui Agustus 2024)."
+    "Informasi hukum umum, bukan nasihat hukum. Artikel dipilih otomatis dan belum tentu sesuai keadaan Anda. "
+    "Data sampai Agustus 2024; aturan yang lebih baru belum tentu tercakup."
+)
+HELP_LINKS = (
+    '<a href="https://ylbhi.or.id/kontak/" target="_blank" rel="noopener noreferrer">jaringan LBH YLBHI</a>'
+    ' atau <a href="https://lbhapik.or.id/" target="_blank" rel="noopener noreferrer">LBH APIK</a>'
 )
 
 
@@ -113,7 +115,8 @@ def _sources_html(docs: list[dict], used_by_model: bool) -> str:
         )
     return (f'<section class="refs" aria-labelledby="refs-h"><div class="refs-head"><span class="refs-dot"></span>'
             f'<h2 id="refs-h">Artikel rujukan</h2></div>'
-            f'<p class="refs-count" aria-hidden="true">{len(docs):02d}</p>'
+            f'<p class="refs-count"><span aria-hidden="true">{len(docs):02d}</span>'
+            f'<span class="sr-only">{len(docs)} artikel rujukan</span></p>'
             f'<p class="refs-sub">{sub} Buka artikelnya untuk memastikan.</p>'
             f'<ol class="ref-list">{"".join(items)}</ol></section>')
 
@@ -150,7 +153,7 @@ def _label(text: str, kind: str = "ok") -> str:
 def answer(question, model_choice, method_label, use_rewriter, top_k, prompt_label):
     question = (question or "").strip()
     if not question:
-        raise gr.Error("Tulis pertanyaan dulu, lalu tekan Kirim.")
+        raise gr.Error("Tulis pertanyaan dulu, lalu tekan Kirim pertanyaan.")
     has_key = bool(rag_core.get_api_key())
     model = None if model_choice.startswith("(default") else model_choice.strip()
 
@@ -166,13 +169,14 @@ def answer(question, model_choice, method_label, use_rewriter, top_k, prompt_lab
             out = {"search_query": question, "rewritten_query": None, "retrieved_docs": docs,
                    "llm": rag_core.LLMResult("", False), "timing": {"retrieval": time.time() - t0}}
     except Exception as e:
-        raise gr.Error(f"Pertanyaan gagal diproses ({type(e).__name__}). Kirim ulang dalam beberapa detik.")
+        print(f"[answer] {type(e).__name__}: {e}", flush=True)
+        raise gr.Error("Layanan jawaban sedang sibuk. Coba lagi sebentar.")
 
     llm = out["llm"]
     if not has_key:
-        ans = (_label("Jawaban otomatis belum aktif", "warn") +
-               "\n\nKunci layanan model bahasa belum diatur, jadi sistem hanya menampilkan "
-               "artikel yang paling relevan dengan pertanyaan Anda. Baca artikel di panel rujukan.")
+        ans = (_label("Jawaban otomatis belum tersedia", "warn") +
+               "\n\nSaat ini sistem hanya menampilkan artikel yang paling relevan dengan pertanyaan Anda. "
+               "Baca artikel di panel rujukan.")
     elif not llm.ok:
         ans = (_label("Jawaban belum bisa dibuat", "warn") +
                f"\n\n{html.escape(llm.error or 'Layanan model bahasa tidak merespons.')}\n\n"
@@ -186,7 +190,8 @@ def answer(question, model_choice, method_label, use_rewriter, top_k, prompt_lab
             ans += ("\n\n> **Jawaban terpotong** karena batas panjang keluaran. "
                     "Bagian akhirnya mungkin hilang; lihat artikel rujukan.")
     note = DISCLAIMER_SHORT if has_key else DISCLAIMER_SEARCH
-    ans += f"\n\n<div class='note' role='note'><strong>Perlu diingat.</strong> {note}</div>"
+    ans += (f"\n\n<div class='note' role='note'><strong>Perlu diingat.</strong> {note} "
+            f"Butuh bantuan manusia? {HELP_LINKS}.</div>")
 
     info, rows = _detail(out, has_key)
     src = _sources_html(out["retrieved_docs"], used_by_model=has_key and llm.ok)
@@ -195,6 +200,7 @@ def answer(question, model_choice, method_label, use_rewriter, top_k, prompt_lab
 
 # ------------------------------------------------------------------ tampilan
 FONTS_HEAD = (
+    '<script>document.documentElement.lang="id";</script>'
     '<link rel="preconnect" href="https://fonts.googleapis.com">'
     '<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>'
     '<link href="https://fonts.googleapis.com/css2?family=Source+Serif+4:opsz,wght@8..60,300;8..60,400;8..60,600'
@@ -231,12 +237,13 @@ CSS = """
 body { background: #FFFFFF; }
 .gradio-container, .gradio-container .prose { font-size: 16px; line-height: 1.6; color: var(--ink); }
 .gradio-container main, .gradio-container .main, .gradio-container .main.fillable { padding: 0 !important; max-width: none !important; }
-.gradio-container > footer, footer.svelte-1rjryqp { display: none !important; }
+.gradio-container footer, footer.svelte-1rjryqp { display: none !important; }
 .ic { flex: none; vertical-align: -0.2em; }
 /* tepi sama rata: blok HTML Gradio tidak boleh menjorok 12px dibanding baris tombol */
 .workspace .html-container { padding-left: 0 !important; padding-right: 0 !important; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
-.gradio-container :focus-visible { outline: 3px solid var(--gold-400) !important; outline-offset: 2px !important; }
+.gradio-container :focus-visible { outline: 3px solid var(--navy-700) !important; outline-offset: 2px !important; }
+.chat-side :focus-visible, .flow-band :focus-visible { outline-color: var(--gold-300) !important; }
 .gradio-container button, .gradio-container a { cursor: pointer; }
 
 /* ---------- cangkang: bar atas + area kerja ---------- */
@@ -263,6 +270,10 @@ body { background: #FFFFFF; }
 .workspace { padding: 28px clamp(16px, 3.5vw, 56px) 40px !important; min-width: 0 !important; background: var(--white); }
 .side-note { background: var(--navy-25); border: 1px solid var(--line); border-radius: 12px; padding: 12px; font-size: .84rem; color: var(--slate); line-height: 1.5; }
 .side-note strong { color: var(--navy-950); font-weight: 600; }
+.side-note a { color: var(--navy-700); font-weight: 600; text-decoration: underline; }
+.chat-side .side-note a { color: var(--gold-300); }
+.side-note a:hover { color: var(--navy-950); }
+.chat-side .side-note a:hover { color: #fff; }
 
 /* ---------- halaman tanya: sidebar chat (riwayat) yang bisa dibuka-tutup ---------- */
 .chat-shell { gap: 24px !important; align-items: flex-start !important; flex-wrap: nowrap !important; }
@@ -272,10 +283,10 @@ body { background: #FFFFFF; }
 .side-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 2px 4px 6px; }
 .side-head .brand-name { color: #fff; font-size: 1.2rem; }
 .side-head .brand-sub { color: #9FB0CB; }
-.chat-side button.side-new { background: var(--gold-400) !important; color: var(--navy-950) !important; border: 0 !important; font-weight: 700 !important;
+.chat-side button.side-new { background: rgba(255,255,255,.08) !important; color: #fff !important; border: 1px solid rgba(255,255,255,.18) !important; font-weight: 700 !important;
   min-height: 44px; border-radius: 12px !important; justify-content: flex-start !important; padding-left: 40px !important; position: relative; }
-.chat-side button.side-new::before { content: "+"; position: absolute; left: 16px; top: 50%; transform: translateY(-52%); font-size: 1.35rem; font-weight: 400; }
-.chat-side button.side-new:hover { background: var(--gold-300) !important; }
+.chat-side button.side-new::before { content: "+"; position: absolute; left: 16px; top: 50%; transform: translateY(-52%); font-size: 1.35rem; font-weight: 400; color: var(--gold-300); }
+.chat-side button.side-new:hover { background: rgba(255,255,255,.14) !important; }
 .side-search input, .side-search textarea { background: rgba(255,255,255,.07) !important; border: 1px solid rgba(255,255,255,.14) !important; color: #fff !important;
   border-radius: 12px !important; min-height: 44px; padding-left: 38px !important;
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%239FB0CB' stroke-width='2' stroke-linecap='round'%3E%3Ccircle cx='11' cy='11' r='7'/%3E%3Cpath d='M20 20l-3.5-3.5'/%3E%3C/svg%3E") !important;
@@ -289,7 +300,8 @@ div.block.side-search, .side-search .block, .side-search label, .side-search .wr
   min-height: 44px; margin: 0 !important; width: 100%; box-shadow: none !important; cursor: pointer; line-height: 1.35; font-size: .9rem !important; }
 .side-hist label:hover { background: rgba(255,255,255,.06) !important; color: #fff !important; }
 .side-hist label.selected, .side-hist label:has(input:checked) { background: rgba(226,179,60,.16) !important; color: #fff !important; }
-.side-hist input[type="radio"] { display: none !important; }
+.side-hist input[type="radio"] { position: absolute !important; width: 1px !important; height: 1px !important; margin: -1px !important; padding: 0 !important; border: 0 !important; overflow: hidden !important; clip: rect(0 0 0 0) !important; white-space: nowrap !important; opacity: 0 !important; }
+.side-hist label:has(input:focus-visible) { outline: 3px solid var(--gold-300) !important; outline-offset: 2px !important; }
 .side-empty { color: #8FA0BD; font-size: .86rem; margin: 2px 6px; }
 .chat-side button.side-del { background: transparent !important; border: 1px solid rgba(255,255,255,.14) !important; color: #9FB0CB !important;
   font-weight: 500 !important; min-height: 44px; border-radius: 12px !important; }
@@ -369,6 +381,9 @@ html:not(.m-entered) .hero-grid .frame { animation: settle 900ms 120ms var(--eas
 .frefs { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
 .frefs li { display: flex; gap: 10px; align-items: flex-start; border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; background: #fff; font-size: .9rem; line-height: 1.35; color: var(--navy-950); font-weight: 600; }
 .frefs li .p { flex: none; background: var(--gold-100); color: var(--gold-800); border-radius: 999px; padding: 1px 8px; font-size: .74rem; font-weight: 700; margin-top: 1px; }
+.fans { border-left: 3px solid var(--gold-400); background: var(--navy-25); border-radius: 10px; padding: 10px 12px; }
+.fans-l { margin: 0 0 2px; font-size: .78rem; font-weight: 700; color: var(--navy-700); text-transform: uppercase; letter-spacing: .04em; }
+.fans-t { margin: 0; font-size: .9rem; line-height: 1.4; color: var(--navy-950); }
 .pause { position: absolute; right: 12px; bottom: 12px; width: 44px; height: 44px; border-radius: 50%; border: 1px solid var(--line); background: #fff;
   display: grid; place-items: center; color: var(--navy-700); cursor: pointer; }
 .pause .i-play { display: none; }
@@ -387,6 +402,7 @@ html:not(.m-entered) .hero-grid .frame { animation: settle 900ms 120ms var(--eas
 .frame.live .frefs li:nth-child(1) { animation-name: f-row1; animation-duration: var(--m-cycle); animation-timing-function: linear; animation-iteration-count: infinite; }
 .frame.live .frefs li:nth-child(2) { animation-name: f-row2; animation-duration: var(--m-cycle); animation-timing-function: linear; animation-iteration-count: infinite; }
 .frame.live .frefs li:nth-child(3) { animation-name: f-row3; animation-duration: var(--m-cycle); animation-timing-function: linear; animation-iteration-count: infinite; }
+.frame.live .fans { animation: f-done var(--m-cycle) linear infinite; }
 .fstack { display: grid; } .fstack > * { grid-area: 1 / 1; }
 .frame:not(.live) .st-run { opacity: 0; }
 .frame.paused * { animation-play-state: paused !important; }
@@ -420,6 +436,8 @@ html:not(.m-entered) .hero-grid .frame { animation: settle 900ms 120ms var(--eas
 .close-sec h2 { font-family: var(--serif); font-weight: 400; color: var(--navy-950); font-size: clamp(2rem, 3.6vw, 3.2rem); line-height: 1.1; margin: 0 0 14px; max-width: 20ch; }
 .close-sec h2 .muted { color: #8A95A8; }
 .close-sec p.sub { color: var(--slate); max-width: 58ch; margin: 0; font-size: 1.05rem; }
+.close-sec a { color: var(--navy-700); font-weight: 600; text-decoration: underline; }
+.close-band .close-sec a { color: var(--navy-950); }
 .close-actions { margin-top: 26px !important; }
 .close-actions > * { flex: 0 0 auto !important; }
 .close-actions button { min-height: 48px; }
@@ -430,6 +448,7 @@ html:not(.m-entered) .hero-grid .frame { animation: settle 900ms 120ms var(--eas
   box-shadow: 0 1px 0 rgba(14,31,59,.03), 0 12px 32px -18px rgba(14,31,59,.35); transition: border-color .15s var(--ease), box-shadow .15s var(--ease); }
 .askbar:focus-within { border-color: var(--navy-600) !important; box-shadow: 0 0 0 4px rgba(42,79,138,.12), 0 12px 32px -18px rgba(14,31,59,.35); }
 .askbar textarea { background: transparent !important; border: 0 !important; box-shadow: none !important; font-size: 1.1rem !important; line-height: 1.5 !important; padding: 8px 0 !important; }
+.askbar textarea::placeholder, .askbar input::placeholder { color: var(--slate) !important; opacity: 1 !important; }
 .askbar .block, .askbar label, .askbar .wrap { background: transparent !important; border: 0 !important; box-shadow: none !important; padding: 0 !important; }
 .askbar button.send { min-height: 48px; min-width: 104px !important; flex: none !important; font-weight: 600 !important; }
 .hero-ask { max-width: 640px; margin-top: 0 !important; }
@@ -466,7 +485,7 @@ html:not(.m-entered) .hero-grid .frame { animation: settle 900ms 120ms var(--eas
 .mode-pill .tag { background: var(--gold-400); color: var(--navy-950); border-radius: 999px; padding: 1px 8px; font-size: .78rem; font-weight: 700; }
 .ask-layout { gap: 28px !important; align-items: flex-start !important; flex-wrap: nowrap !important; }
 .refs-col { background: var(--navy-25); border: 1px solid var(--line) !important; border-radius: 18px !important; padding: 20px !important; }
-.chat-history { min-height: 420px; max-height: min(62vh, 760px); overflow-y: auto; border: 1px solid var(--line) !important; border-radius: 18px !important; background: var(--navy-25) !important; padding: clamp(16px, 3vw, 30px) !important; }
+.chat-history { min-height: 300px; overflow-y: auto; border: 1px solid var(--line) !important; border-radius: 18px !important; background: var(--navy-25) !important; padding: clamp(16px, 3vw, 30px) !important; }
 .chat-history .message { font-size: 1rem !important; line-height: 1.7 !important; }
 .chat-history .message.user { background: var(--navy-700) !important; color: white !important; border-radius: 18px 18px 4px 18px !important; }
 .chat-history .message.user, .chat-history .message.user * { color: #FFFFFF !important; }
@@ -474,7 +493,11 @@ html:not(.m-entered) .hero-grid .frame { animation: settle 900ms 120ms var(--eas
 .chat-tools { display:flex; justify-content:space-between; align-items:center; gap:12px; margin: 12px 0 2px; }
 .ask-main { width:100%; min-width:0; }
 .sources-accordion { margin-top: 20px !important; border: 1px solid var(--line) !important; border-radius: 14px !important; background: var(--white) !important; }
+.sources-accordion button, .sources-accordion .label-wrap,
+.exp-acc button, .exp-acc .label-wrap { min-height: 44px !important; }
 .sources-accordion .refs-count { font-size: 2rem; }
+.sources-accordion .label-wrap:not(.open) .icon,
+.exp-acc .label-wrap:not(.open) .icon { transform: rotate(-90deg) !important; }
 .refs-head { display: flex; align-items: center; gap: 8px; }
 .refs-head h2 { font-family: var(--sans); font-size: 1rem; font-weight: 600; color: var(--navy-950); margin: 0; }
 .refs-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--gold-400); box-shadow: 0 0 0 4px rgba(226,179,60,.2); }
@@ -492,7 +515,7 @@ html:not(.m-entered) .hero-grid .frame { animation: settle 900ms 120ms var(--eas
 
 .greet { margin: 2vh 0 18px; }
 .greet h1 { font-family: var(--serif); font-weight: 600; font-size: clamp(2.2rem, 4vw, 3.4rem); line-height: 1.05; color: var(--navy-950); margin: 0; }
-.greet p { font-family: var(--serif); font-weight: 300; font-size: clamp(1.5rem, 2.6vw, 2.2rem); line-height: 1.15; color: #8A95A8; margin: 4px 0 0; }
+.greet p { font-family: var(--serif); font-weight: 300; font-size: clamp(1.5rem, 2.6vw, 2.2rem); line-height: 1.15; color: var(--slate); margin: 4px 0 0; }
 .ask-note { color: var(--slate); font-size: .86rem; margin: 14px 2px 0; }
 div.block.answer-card { margin-top: 22px; background: var(--white); border: 1px solid var(--line) !important; border-left: 4px solid var(--gold-400) !important;
   border-radius: 16px; padding: 8px 24px 18px !important; animation: rise .4s var(--ease) both; }
@@ -500,6 +523,8 @@ div.block.answer-card { margin-top: 22px; background: var(--white); border: 1px 
 .answer-label { display: flex; align-items: center; gap: 8px; font-weight: 700; color: var(--navy-700); margin: 12px 0 0 !important; }
 .answer-label.warn { color: var(--gold-800); }
 .note { position: relative; background: var(--gold-100); border-radius: 12px; padding: 10px 12px 10px 40px; color: #4D3A08; font-size: .92rem; margin-top: 14px; }
+.note a { color: var(--gold-800); font-weight: 600; text-decoration: underline; }
+.note a:hover { color: var(--navy-950); }
 .note::before { content: ""; position: absolute; left: 12px; top: 12px; width: 18px; height: 18px; background: var(--gold-800);
   -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round'%3E%3Ccircle cx='12' cy='12' r='9'/%3E%3Cpath d='M12 11v5M12 8v.01'/%3E%3C/svg%3E") center/contain no-repeat;
           mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round'%3E%3Ccircle cx='12' cy='12' r='9'/%3E%3Cpath d='M12 11v5M12 8v.01'/%3E%3C/svg%3E") center/contain no-repeat; }
@@ -524,8 +549,10 @@ button.newchat { min-height: 44px; font-size: .9rem !important; flex: none !impo
 .facts > div + div { padding-left: 18px; border-left: 1px solid var(--line); }
 .facts .v { font-family: var(--serif); font-size: 2rem; font-weight: 400; color: var(--navy-950); line-height: 1.1; font-variant-numeric: tabular-nums; }
 .facts .l { color: var(--slate); font-size: .92rem; margin-top: 4px; }
-.prose table { display: block; overflow-x: auto; max-width: 100%; }
+.prose table { display: table; width: 100%; max-width: 100%; border-collapse: collapse; }
+.prose th, .prose td { border: 1px solid var(--line) !important; padding: 10px 12px !important; }
 .prose th { background: var(--navy-50); color: var(--navy-950); }
+@media (max-width: 640px) { .prose table { display: block; overflow-x: auto; } }
 .status { display: inline-block; padding: 2px 10px; border-radius: 999px; background: var(--gold-100); color: var(--gold-800); font-size: .82rem; font-weight: 700; white-space: nowrap; }
 
 /* ---------- beranda: nama + tagline (momen pembuka) ---------- */
@@ -633,9 +660,8 @@ html:not(.m-entered) .hero-grid .enter-3 { animation-delay: 940ms !important; }
   .ask-top { flex-wrap: wrap !important; }
   /* sidebar chat jadi panel geser di atas konten; tertutup secara bawaan */
   .chat-side { position: fixed !important; top: 0; left: 0; bottom: 0; max-height: none; width: min(86vw, 320px) !important; z-index: 60;
-    border-radius: 0 18px 18px 0 !important; transform: translateX(-105%); transition: transform 240ms var(--ease-ui); display: flex !important; }
-  .chat-shell.side-open .chat-side { transform: none; box-shadow: 0 0 0 100vmax rgba(14,31,59,.35); }
-  .chat-shell.side-closed .chat-side { display: flex !important; }
+    border-radius: 0 18px 18px 0 !important; display: none !important; }
+  .chat-shell.side-open .chat-side { display: flex !important; box-shadow: 0 0 0 100vmax rgba(14,31,59,.35); }
 }
 """
 
@@ -645,6 +671,7 @@ FORCE_LIGHT_JS = """
   const u = new URL(window.location);
   if (u.searchParams.get('__theme') !== 'light') { u.searchParams.set('__theme', 'light'); window.location.replace(u.href); return; }
   const root = document.documentElement;
+  root.lang = 'id';
   // entrance hero hanya sekali per kunjungan
   setTimeout(() => root.classList.add('m-entered'), 1900);
   // loop visual (app-frame, diagram) hanya jalan bila layar >= 640px dan pengguna tidak memilih kurangi gerakan
@@ -659,6 +686,12 @@ FORCE_LIGHT_JS = """
     const b = e.target.closest('.pause'); if (!b) return;
     const box = b.closest('[data-loop]'); const p = box.classList.toggle('paused');
     b.setAttribute('aria-pressed', p ? 'true' : 'false'); b.setAttribute('aria-label', p ? 'Putar animasi' : 'Jeda animasi');
+  });
+  // Esc menutup panel riwayat di ponsel
+  document.addEventListener('keydown', e => {
+    if (e.key !== 'Escape') return;
+    const s = document.querySelector('.chat-shell');
+    if (s) s.classList.remove('side-open');
   });
 }
 """
@@ -677,9 +710,9 @@ SIDE_HEAD_HTML = f"""
 <div><p class="brand-name">{BRAND_NAME}</p><p class="brand-sub">Riwayat percakapan</p></div></div></div>
 """
 
-SIDE_NOTE = """<div class="side-note"><strong>Panduan awal, bukan patokan utama.</strong> Jawaban disusun dari artikel
-Klinik Hukumonline untuk membantu Anda memahami persoalan. Untuk keputusan penting, sebaiknya konsultasikan
-dengan advokat atau lembaga bantuan hukum.</div>"""
+SIDE_NOTE = f"""<div class="side-note"><strong>Panduan awal, bukan nasihat hukum.</strong> Jawaban disusun dari artikel
+Klinik Hukumonline untuk membantu Anda memahami persoalan. Untuk keputusan penting, konsultasikan dengan advokat
+atau {HELP_LINKS}.</div>"""
 
 PAUSE_BTN = ('<button class="pause" type="button" aria-pressed="false" aria-label="Jeda animasi">'
              '<svg class="i-pause" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4h3v16H7zM14 4h3v16h-3z" fill="currentColor"/></svg>'
@@ -711,6 +744,10 @@ HERO_FRAME = f"""
       <li><span class="p">Rujukan 2</span>Gaji Tidak Tepat Waktu</li>
       <li><span class="p">Rujukan 3</span>Karyawan Lupa Isi Form Lembur, Wajibkah Upah Lembur Dibayarkan?</li>
     </ol>
+    <div class="fans">
+      <p class="fans-l">Jawaban siap</p>
+      <p class="fans-t">Ringkasan tiga artikel di atas, dengan tautan ke setiap sumbernya.</p>
+    </div>
   </div>
   {PAUSE_BTN}
 </div>
@@ -751,16 +788,16 @@ DIAGRAM_SVG = (
 
 HOME_BELOW = f"""
 <section class="flow-band" data-loop aria-labelledby="flow-h">
-  <h2 id="flow-h">Jawaban disusun dari tiga artikel rujukan. <span class="muted">Bukan dari ingatan model.</span></h2>
-  <p class="sub">Pertanyaan Anda dicari dengan dua cara sekaligus, lewat makna dan lewat kata kunci. Tiga artikel teratas
-  lalu diberikan ke model bahasa sebagai satu-satunya bahan jawaban.</p>
+  <h2 id="flow-h">Setiap jawaban membawa artikel rujukan. <span class="muted">Buka sumbernya, nilai sendiri.</span></h2>
+  <p class="sub">Pertanyaan Anda dicari lewat makna dan kata kunci. Tiga artikel teratas menjadi bahan utama jawaban;
+  model diarahkan menjawab hanya dari artikel itu, dan kepatuhan model sedang diuji.</p>
   {DIAGRAM_SVG}
   <ol class="flow-list">
     <li><div>Pertanyaan<span>ditulis dengan bahasa sehari-hari</span></div></li>
     <li><div>Penulis ulang<span>diubah jadi 3–8 kata kunci hukum</span></div></li>
     <li><div>Makna (e5) dan kata kunci (BM25)<span>masing-masing 30 kandidat</span></div></li>
     <li><div>Gabung peringkat<span>RRF, ambil 3 teratas</span></div></li>
-    <li><div>Model bahasa<span>menjawab hanya dari 3 artikel itu</span></div></li>
+    <li><div>Model bahasa<span>menyusun jawaban dari 3 artikel itu</span></div></li>
     <li><div>Jawaban<span>tampil dengan 3 tautan sumber</span></div></li>
   </ol>
   {PAUSE_BTN}
@@ -779,11 +816,11 @@ TOPICS = [
 TOPICS_HEAD = """<div><h2>Topik yang sering ditanyakan. <span class="muted">Pilih satu untuk mencoba.</span></h2>
 <p class="sub">Contoh pertanyaan dari enam bidang hukum yang banyak dibahas di Klinik Hukumonline. Kartu langsung mengirim pertanyaannya.</p></div>"""
 
-CLOSE_HTML = """
+CLOSE_HTML = f"""
 <section class="close-sec" aria-labelledby="close-h">
   <h2 id="close-h">Informasi hukum umum, bukan nasihat hukum. <span class="muted">Data sampai Agustus 2024.</span></h2>
   <p class="sub">Aturan sesudahnya, termasuk KUHP baru yang berlaku 2 Januari 2026, belum tentu tercakup. Untuk sengketa,
-  ancaman pidana, atau tenggat waktu, hubungi advokat atau lembaga bantuan hukum.</p>
+  ancaman pidana, atau tenggat waktu, hubungi advokat, {HELP_LINKS}, atau layanan bantuan hukum di pengadilan setempat.</p>
 </section>
 """
 
@@ -791,7 +828,7 @@ HOME_FOOT = "<p class='foot'>Isi artikel milik Klinik Hukumonline, dari dataset 
 
 GREET_HTML = """<div class="greet"><h1>Tanya hukum.</h1><p>Ceritakan keadaannya dengan bahasa sehari-hari.</p></div>"""
 
-ASK_NOTE = ("<p class='ask-note'>Jawaban disusun otomatis sebagai informasi hukum umum dan panduan awal, bukan patokan utama. "
+ASK_NOTE = ("<p class='ask-note'>Jawaban disusun otomatis sebagai informasi hukum umum dan panduan awal, bukan nasihat hukum. "
             "Hindari menulis data pribadi seperti nama lengkap atau nomor identitas.</p>")
 
 CARA_KERJA_HTML = """
@@ -927,8 +964,8 @@ def open_chat(chat_id, saved):
     """Buka percakapan lama dari menu riwayat."""
     for c in saved or []:
         if c.get("id") == chat_id:
-            return c["messages"], chat_id, SOURCES_EMPTY
-    return gr.update(), gr.update(), gr.update()
+            return c["messages"], chat_id, SOURCES_EMPTY, gr.update(label="Artikel rujukan", open=False)
+    return gr.update(), gr.update(), gr.update(), gr.update()
 
 
 def add_user_turn(question, history):
@@ -936,7 +973,7 @@ def add_user_turn(question, history):
     history = list(history or [])
     question = (question or "").strip()
     if not question:
-        gr.Warning("Tulis pertanyaan dulu, lalu tekan Kirim.")
+        gr.Warning("Tulis pertanyaan dulu, lalu tekan Kirim pertanyaan.")
         return history, "", ""
     history += [{"role": "user", "content": question}, {"role": "assistant", "content": PENDING_MSG}]
     return history, "", question
@@ -946,15 +983,18 @@ def answer_in_chat(question, model_choice, method_label, use_rewriter, top_k, pr
     """Langkah 2: jalankan pipeline yang sama (answer()) lalu ganti penanda proses dengan jawaban."""
     history = list(history or [])
     if not question:
-        return history, gr.update(), gr.update(), gr.update()
+        return history, gr.update(), gr.update(), gr.update(), gr.update()
     try:
         result = answer(question, model_choice, method_label, use_rewriter, top_k, prompt_label)
         answer_md = result[0].get("value", "") if isinstance(result[0], dict) else str(result[0])
-        extra = result[1:]
-        answer_md = _with_sources(answer_md, result[3])
+        rows = result[3]
+        n = len(rows or [])
+        extra = result[1:] + (gr.update(label=f"Artikel rujukan ({n} artikel)" if n else "Artikel rujukan",
+                                        open=bool(n)),)
+        answer_md = _with_sources(answer_md, rows)
     except Exception as e:  # gr.Error dari answer() tampil di chat, bukan hilang
         answer_md = _label("Jawaban belum bisa dibuat", "warn") + "\n\n" + html.escape(getattr(e, "message", str(e)))
-        extra = (gr.update(), gr.update(), gr.update())
+        extra = (gr.update(), gr.update(), gr.update(), gr.update(open=False))
     last = history[-1] if history else None
     if last is not None and _msg_role(last) == "assistant" and PENDING_MSG in _msg_text(last):
         history[-1] = {"role": "assistant", "content": answer_md}
@@ -1000,8 +1040,7 @@ def build_ui() -> gr.Blocks:
     default_model = rag_core.get_default_model() or MODEL_CHOICES[0]
     models = MODEL_CHOICES if default_model in MODEL_CHOICES else [default_model] + MODEL_CHOICES
     has_key = bool(rag_core.get_api_key())
-    mode_html = ("<span class='mode-pill'>Tanya hukum <span class='tag'>Jawaban otomatis aktif</span></span>" if has_key
-                 else "<span class='mode-pill'>Tanya hukum <span class='tag'>Mode cari artikel</span></span>")
+    mode_html = "" if has_key else "<span class='mode-pill'>Mode cari artikel</span>"
 
     with gr.Blocks(title=f"{BRAND_NAME}: chatbot informasi hukum", fill_width=True) as demo:
         with gr.Column(elem_classes="shell"):
@@ -1027,6 +1066,7 @@ def build_ui() -> gr.Blocks:
                                 gr.HTML(HERO_HTML, padding=False)
                                 with gr.Row(elem_classes=["askbar", "hero-ask", "enter", "enter-2"]):
                                     hq = gr.Textbox(show_label=False, container=False, lines=1, max_lines=6, scale=1,
+                                                    label="Pertanyaan hukum Anda",
                                                     placeholder="Contoh: gaji lembur saya tidak dibayar, lapor ke mana?")
                                     hbtn = gr.Button("Ajukan pertanyaan", variant="primary", elem_classes="send", scale=0)
                                 with gr.Row(elem_classes=["hero-actions", "enter", "enter-3"]):
@@ -1053,6 +1093,7 @@ def build_ui() -> gr.Blocks:
                                     side_close = gr.Button("Tutup panel riwayat", elem_classes="side-close", scale=0)
                                 new_chat = gr.Button("Percakapan baru", elem_classes="side-new")
                                 search = gr.Textbox(show_label=False, container=False, lines=1, max_lines=1,
+                                                    label="Cari riwayat percakapan",
                                                     placeholder="Cari riwayat…", elem_classes="side-search")
                                 gr.HTML("<p class='side-label'>Riwayat</p>", padding=False)
                                 hist = gr.Radio(choices=[], value=None, show_label=False, container=False,
@@ -1065,24 +1106,27 @@ def build_ui() -> gr.Blocks:
                                 with gr.Row(elem_classes="ask-top"):
                                     side_toggle = gr.Button("Riwayat", variant="secondary", size="sm",
                                                             elem_classes="side-toggle", scale=0)
-                                    gr.HTML(mode_html, padding=False)
+                                    if mode_html:
+                                        gr.HTML(mode_html, padding=False)
                                 gr.HTML(GREET_HTML, padding=False)
-                                chat = gr.Chatbot(height=520, layout="bubble", show_label=False,
+                                chat = gr.Chatbot(height="clamp(320px, calc(100vh - 470px), 560px)",
+                                                  layout="bubble", show_label=False,
                                                   elem_classes="chat-history", placeholder="Percakapan Anda akan muncul di sini.")
                                 with gr.Row(elem_classes="askbar"):
                                     q = gr.Textbox(show_label=False, container=False, lines=1, max_lines=6, scale=1,
+                                                   label="Pertanyaan hukum Anda",
                                                    placeholder="Tulis pertanyaan Anda di sini…")
                                     btn = gr.Button("Kirim pertanyaan", variant="primary", elem_classes="send", scale=0)
-                                with gr.Row(elem_classes="chips"):
-                                    chips = [gr.Button(e, size="sm", elem_classes="chip") for e in EXAMPLES]
                                 gr.HTML(ASK_NOTE, padding=False)
                                 with gr.Accordion("Artikel rujukan untuk pertanyaan terakhir", open=False,
-                                                  elem_classes="sources-accordion"):
+                                                  elem_classes="sources-accordion") as sources_acc:
                                     src = gr.HTML(SOURCES_EMPTY, padding=False)
+                                with gr.Row(elem_classes="chips"):
+                                    chips = [gr.Button(e, size="sm", elem_classes="chip") for e in EXAMPLES]
 
-                                with gr.Accordion("Mode eksperimen: untuk pengujian, bukan untuk pengguna umum",
+                                with gr.Accordion("Panel pengujian: bandingkan metode dan lihat detail",
                                                   open=False, elem_classes="exp-acc"):
-                                    gr.Markdown("Pengaturan untuk membandingkan komponen sistem saat demo dan evaluasi. "
+                                    gr.Markdown("Untuk demo dan evaluasi: bandingkan metode pencarian, model, dan jumlah rujukan. "
                                                 "Nilai default adalah konfigurasi yang dipakai tim.")
                                     with gr.Row():
                                         model = gr.Dropdown(models, value=default_model, allow_custom_value=True,
@@ -1120,10 +1164,11 @@ def build_ui() -> gr.Blocks:
         # ---------------- tanya (pipeline sama: answer())
         pending = gr.State("")
         cur_id = gr.State("")                                   # id percakapan yang sedang aktif
+        del_armed = gr.State(0.0)                               # 0 = tidak menunggu konfirmasi; selain itu = waktu klik pertama
         saved = gr.BrowserState([], storage_key="chatbot_hukum_riwayat",
                                 secret=os.getenv("BROWSER_STATE_SECRET", "chatbot-hukum-uas-nlp-riwayat"))  # kunci tetap: riwayat tetap terbaca setelah app di-restart
         inputs = [pending, model, method, rewriter, top_k, prompt, chat]
-        outputs = [chat, src, info, table]
+        outputs = [chat, src, info, table, sources_acc]
         busy = lambda: gr.update(interactive=False, value="Mencari jawaban…")
         idle = lambda: gr.update(interactive=True, value="Kirim pertanyaan")
 
@@ -1162,24 +1207,34 @@ def build_ui() -> gr.Blocks:
         def new_conversation(history, cid, s, query):
             s, _, _ = save_chat(history, cid, s)                 # simpan yang lama dulu
             upd, msg = _hist_update(s, query, value=None)
-            return s, "", upd, msg, "", [], SOURCES_EMPTY, "", None
+            return (s, "", upd, msg, "", [], SOURCES_EMPTY, "", None,
+                    gr.update(label="Artikel rujukan", open=False))
 
         (new_chat.click(new_conversation, [chat, cur_id, saved, search],
-                        [saved, cur_id, hist, hist_info, q, chat, src, info, table], show_progress="hidden")
+                        [saved, cur_id, hist, hist_info, q, chat, src, info, table, sources_acc], show_progress="hidden")
                  .then(None, None, None, js=CLOSE_SIDE_MOBILE_JS))
         def _search(qq, s, cid):
             upd, msg = _hist_update(s, qq, value=cid or None)
             return upd, msg
 
         search.change(_search, [search, saved, cur_id], [hist, hist_info], show_progress="hidden", trigger_mode="always_last")
-        (hist.input(open_chat, [hist, saved], [chat, cur_id, src], show_progress="hidden")
+        (hist.input(open_chat, [hist, saved], [chat, cur_id, src, sources_acc], show_progress="hidden")
              .then(None, None, None, js=CLOSE_SIDE_MOBILE_JS))
 
-        def clear_all():
+        CLEAR_WINDOW = 8.0
+        def clear_all(armed_at):
+            now = time.time()
+            if not armed_at or now - float(armed_at) > CLEAR_WINDOW:
+                gr.Warning("Klik sekali lagi dalam 8 detik untuk menghapus semua riwayat.")
+                return (gr.update(), gr.update(), gr.update(), gr.update(), gr.update(), gr.update(),
+                        gr.update(), now, gr.update(value="Yakin? Klik lagi"), gr.update())
             upd, msg = _hist_update([], "")
-            return [], upd, msg, "", [], "", SOURCES_EMPTY
+            return ([], upd, msg, "", [], "", SOURCES_EMPTY, 0.0,
+                    gr.update(value="Hapus semua riwayat"),
+                    gr.update(label="Artikel rujukan", open=False))
 
-        del_hist.click(clear_all, None, [saved, hist, hist_info, search, chat, cur_id, src])
+        del_hist.click(clear_all, [del_armed],
+                       [saved, hist, hist_info, search, chat, cur_id, src, del_armed, del_hist, sources_acc])
 
         def _load_hist(s):
             print(f"[riwayat] dimuat saat halaman dibuka: {len(s or [])} percakapan", flush=True)
