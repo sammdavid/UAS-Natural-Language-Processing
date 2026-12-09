@@ -18,9 +18,11 @@ Tanpa key, app tetap jalan sebagai pencarian artikel (tanpa jawaban otomatis).
 from __future__ import annotations
 
 import argparse
+import base64
 import html
 import os
 import time
+from pathlib import Path
 from urllib.parse import urlparse
 
 import gradio as gr
@@ -51,8 +53,40 @@ EXAMPLES = [
     "Kena PHK mendadak tanpa pesangon, apa yang bisa dilakukan?",
     "Belanja online, barang tidak dikirim. Bisa lapor?",
 ]
-PAGES = ["beranda", "tanya", "cara", "tentang"]
-NAV_LABELS = {"beranda": "Beranda", "tanya": "Tanya hukum", "cara": "Cara kerja", "tentang": "Tentang & evaluasi"}
+PAGES = ["beranda", "tanya", "tentang"]
+NAV_LABELS = {"beranda": "Beranda", "tanya": "Tanya Hukum", "tentang": "Tentang & Evaluasi"}
+
+_ASSETS_DIR = Path(__file__).resolve().parent / "images"
+_HERO_ASSET = _ASSETS_DIR / "photo-1588580000645-4562a6d2c839.avif"
+_HERO_BG_URI = (
+    "data:image/avif;base64," + base64.b64encode(_HERO_ASSET.read_bytes()).decode("ascii")
+    if _HERO_ASSET.exists() else ""
+)
+
+
+def _profile_photo_uri(stem: str) -> str:
+    """Cari foto profil di images/profile/<stem>.* lalu perkecil untuk base64 URI."""
+    prof_dir = _ASSETS_DIR / "profile"
+    if not prof_dir.exists():
+        return ""
+    match = next((p for p in prof_dir.iterdir()
+                  if p.is_file() and p.stem.lower() == stem.lower()
+                  and p.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp")), None)
+    if not match:
+        return ""
+    try:
+        from io import BytesIO
+        from PIL import Image, ImageOps
+        with Image.open(match) as im:
+            im = ImageOps.exif_transpose(im).convert("RGB")
+            if im.width > 360:
+                im = im.resize((360, max(1, round(im.height * 360 / im.width))), Image.Resampling.LANCZOS)
+            buf = BytesIO()
+            im.save(buf, format="JPEG", quality=86, optimize=True)
+            return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+    except Exception:
+        ext = "jpeg" if match.suffix.lower() in (".jpg", ".jpeg") else match.suffix.lower().lstrip(".")
+        return f"data:image/{ext};base64," + base64.b64encode(match.read_bytes()).decode("ascii")
 
 DISCLAIMER_SHORT = (
     "Informasi hukum umum, bukan nasihat hukum. Data artikel sampai Agustus 2024, jadi aturan yang lebih baru "
@@ -82,13 +116,14 @@ IC = {
     "chat": '<path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/>',
     "link": '<path d="M14 4h6v6"/><path d="M20 4l-9 9"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>',
     "alert": '<path d="M12 3l9.5 17H2.5z"/><path d="M12 10v4"/><path d="M12 17.5v.01"/>',
+    "gavel": '<path d="m14.5 12.5-8 8a2.12 2.12 0 1 1-3-3l8-8"/><path d="m16 16 6-6"/><path d="m8 8 6-6"/><path d="m9 7 8 8"/><path d="m21 11-8-8"/>',
     "user": '<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',
 }
 
 
 # ------------------------------------------------------------------ logika (tidak mengubah pipeline)
 SOURCES_EMPTY = (
-    '<section class="refs" aria-labelledby="refs-h"><div class="refs-head"><span class="refs-dot"></span>'
+    '<section class="refs" aria-labelledby="refs-h"><div class="refs-head">'
     '<h2 id="refs-h">Artikel rujukan</h2></div>'
     '<p class="refs-empty">Setelah Anda bertanya, artikel Klinik Hukumonline yang dipakai untuk menjawab '
     'muncul di sini lengkap dengan tautannya.</p></section>'
@@ -107,21 +142,67 @@ def _sources_html(docs: list[dict], used_by_model: bool) -> str:
             url = ""
         host = urlparse(url).netloc.replace("www.", "") if url else "sumber tidak tersedia"
         items.append(
-            f'<li class="ref" style="--i:{i - 1}"><a href="{html.escape(url, quote=True)}" target="_blank" rel="noopener noreferrer">'
+            f'<li class="ref"><a href="{html.escape(url, quote=True)}" target="_blank" rel="noopener noreferrer">'
             f'<span class="ref-pill">Rujukan {i}</span>'
             f'<span class="ref-title">{html.escape(d["title"])}</span>'
             f'<span class="ref-host">{html.escape(host)} {_icon(IC["link"], 14)}'
             f'<span class="sr-only"> (buka di tab baru)</span></span></a></li>'
         )
-    return (f'<section class="refs" aria-labelledby="refs-h"><div class="refs-head"><span class="refs-dot"></span>'
-            f'<h2 id="refs-h">Artikel rujukan</h2></div>'
-            f'<p class="refs-count"><span aria-hidden="true">{len(docs):02d}</span>'
-            f'<span class="sr-only">{len(docs)} artikel rujukan</span></p>'
+    return (f'<section class="refs" aria-labelledby="refs-h"><div class="refs-head">'
+            f'<h2 id="refs-h">Artikel rujukan</h2>'
+            f'<span class="refs-badge">{len(docs)} sumber</span></div>'
             f'<p class="refs-sub">{sub} Buka artikelnya untuk memastikan.</p>'
             f'<ol class="ref-list">{"".join(items)}</ol></section>')
 
 
-def _detail(out: dict, has_key: bool) -> tuple[str, list[list]]:
+def _chat_sources_block(docs: list[dict]) -> str:
+    """Blok Artikel rujukan yang dapat dibuka/tutup langsung di dalam balasan chatbot."""
+    links = []
+    for i, d in enumerate(docs or [], 1):
+        url = str(d.get("source") or "")
+        if not url.startswith(("https://", "http://")):
+            continue
+        title = html.escape(str(d.get("title") or "Artikel rujukan"))
+        host = html.escape(urlparse(url).netloc.replace("www.", ""))
+        links.append(
+            f'<li><a href="{html.escape(url, quote=True)}" target="_blank" rel="noopener noreferrer">'
+            f'<span class="cs-num">{i}.</span> <span class="cs-title">{title}</span> '
+            f'<span class="cs-host">{host} ↗</span></a></li>'
+        )
+    if not links:
+        return ""
+    return (
+        f'\n\n<details class="chat-sources">'
+        f'<summary><span>Artikel rujukan ({len(links)} sumber)</span>'
+        f'<span class="cs-chev" aria-hidden="true">▾</span></summary>'
+        f'<ol class="chat-sources-list">{"".join(links)}</ol>'
+        f'</details>'
+    )
+
+
+def _detail_table_html(rows: list[list]) -> str:
+    if not rows:
+        return "<p class='refs-empty'>Belum ada detail pencarian.</p>"
+    trs = []
+    for r in rows:
+        url = str(r[5] or "")
+        link = f'<a href="{html.escape(url, quote=True)}" target="_blank" rel="noopener noreferrer">Buka</a>' if url.startswith(("http://", "https://")) else "—"
+        score = f"{r[2]:.5f}" if isinstance(r[2], float) else html.escape(str(r[2] or "—"))
+        d_rank = html.escape(str(r[3])) if r[3] is not None else "—"
+        b_rank = html.escape(str(r[4])) if r[4] is not None else "—"
+        trs.append(
+            f"<tr><td class='num'>{r[0]}</td><td>{html.escape(str(r[1]))}</td>"
+            f"<td class='num'>{score}</td><td class='num'>{d_rank}</td>"
+            f"<td class='num'>{b_rank}</td><td>{link}</td></tr>"
+        )
+    return (
+        "<div class='table-scroll'><table class='detail-table'><thead><tr>"
+        "<th>#</th><th>Judul artikel</th><th>Skor</th><th>Dense</th><th>BM25</th><th>Sumber</th>"
+        f"</tr></thead><tbody>{''.join(trs)}</tbody></table></div>"
+    )
+
+
+def _detail(out: dict, has_key: bool) -> tuple[str, str]:
     t, llm = out["timing"], out["llm"]
     lines = [f"**Kueri pencarian:** {html.escape(out['search_query'])}"
              + (" _(hasil query rewriter)_" if out["rewritten_query"] is not None else "")]
@@ -142,10 +223,12 @@ def _detail(out: dict, has_key: bool) -> tuple[str, list[list]]:
     for i, d in enumerate(out["retrieved_docs"], 1):
         score = d.get("rrf_score", d.get("dense_score", d.get("bm25_score")))
         rows.append([i, d["title"], score, d.get("dense_rank"), d.get("bm25_rank"), d["source"]])
-    return "  \n".join(lines), rows
+    return "  \n".join(lines), _detail_table_html(rows)
 
 
 def _label(text: str, kind: str = "ok") -> str:
+    if kind == "ok" and text.startswith("§ "):
+        return f'<p class="answer-label {kind}"><span class="ans-sig" aria-hidden="true">§</span><span>{html.escape(text[2:])}</span></p>'
     icon = IC["chat"] if kind == "ok" else IC["alert"]
     return f'<p class="answer-label {kind}">{_icon(icon, 18)}<span>{text}</span></p>'
 
@@ -176,635 +259,1377 @@ def answer(question, model_choice, method_label, use_rewriter, top_k, prompt_lab
     if not has_key:
         ans = (_label("Jawaban otomatis belum tersedia", "warn") +
                "\n\nSaat ini sistem hanya menampilkan artikel yang paling relevan dengan pertanyaan Anda. "
-               "Baca artikel di panel rujukan.")
+               "Buka bagian Artikel rujukan di bawah ini.")
     elif not llm.ok:
         ans = (_label("Jawaban belum bisa dibuat", "warn") +
                f"\n\n{html.escape(llm.error or 'Layanan model bahasa tidak merespons.')}\n\n"
-               "Artikel yang relevan tetap ditampilkan di panel rujukan.")
+               "Artikel yang relevan tetap tersedia pada bagian Artikel rujukan di bawah ini.")
     elif not llm.content:
         ans = (_label("Jawaban kosong", "warn") +
-               "\n\nModel tidak mengembalikan jawaban. Kirim ulang pertanyaan, atau baca artikel rujukan.")
+               "\n\nModel tidak mengembalikan jawaban. Kirim ulang pertanyaan, atau buka Artikel rujukan di bawah ini.")
     else:
-        ans = _label("Jawaban") + "\n\n" + llm.content
+        ans = _label("§ Ringkasan Asas") + "\n\n" + llm.content
         if llm.finish_reason == "length":
             ans += ("\n\n> **Jawaban terpotong** karena batas panjang keluaran. "
-                    "Bagian akhirnya mungkin hilang; lihat artikel rujukan.")
+                    "Bagian akhirnya mungkin hilang; lihat Artikel rujukan di bawah ini.")
+    ans += _chat_sources_block(out["retrieved_docs"])
     note = DISCLAIMER_SHORT if has_key else DISCLAIMER_SEARCH
     ans += (f"\n\n<div class='note' role='note'><strong>Perlu diingat.</strong> {note} "
             f"Butuh bantuan manusia? {HELP_LINKS}.</div>")
 
-    info, rows = _detail(out, has_key)
+    info, table_html = _detail(out, has_key)
     src = _sources_html(out["retrieved_docs"], used_by_model=has_key and llm.ok)
-    return gr.update(value=ans, visible=True), src, info, rows
+    n_docs = len(out["retrieved_docs"])
+    return gr.update(value=ans, visible=True), src, info, table_html, n_docs
 
 
 # ------------------------------------------------------------------ tampilan
 FONTS_HEAD = (
     '<script>document.documentElement.lang="id";</script>'
+    '<meta name="description" content="Asas adalah asisten informasi hukum Indonesia berbasis 7.172 artikel tanya-jawab Klinik Hukumonline lengkap dengan tautan rujukan.">'
     '<link rel="preconnect" href="https://fonts.googleapis.com">'
     '<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>'
-    '<link href="https://fonts.googleapis.com/css2?family=Source+Serif+4:opsz,wght@8..60,300;8..60,400;8..60,600'
-    '&family=Public+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">'
+    '<link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">'
 )
 
-CSS = """
-.gradio-container {
-  --navy-950: #0E1F3B; --navy-900: #152A4D; --navy-700: #1F3D6E; --navy-600: #2A4F8A; --navy-50: #EEF2F8; --navy-25: #F6F8FC;
-  --gold-400: #E2B33C; --gold-300: #EDCB72; --gold-100: #FBF1D6; --gold-800: #6E520B;
-  --white: #FFFFFF; --ink: #14213A; --slate: #5E6B80; --line: #E3E8F0;
-  --serif: 'Source Serif 4', Georgia, serif;
-  --sans: 'Public Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
-  --ease: cubic-bezier(.2,.7,.2,1);
+CSS = f"""
+:root {{
+  --hero-bg: #131C26;
+  --bg: #FFFFFF;
+  --bg-soft: #F7F9FA;
+  --surface: #FFFFFF;
+  --surface-2: #F1F5F7;
+  --surface-3: #E5ECEF;
+  --teal-soft: #E9F3F4;
+  --teal-border: #C5DCDF;
+  --teal: #175B61;
+  --teal-hover: #10454A;
+  --teal-light: #72CDD3;
+  --ink: #131C26;
+  --ink-2: #2C3846;
+  --muted: #526171;
+  --line: #DCE3EA;
+  --line-strong: #C2CDD8;
+  --accent: #175B61;
+  --accent-hover: #10454A;
+  --accent-soft: #E9F3F4;
+  --accent-border: #B8D8DC;
+  --ok: #175B61;
+  --warn-bg: #FDF7EA;
+  --warn-border: #E5D1A4;
+  --warn-ink: #64450E;
+  --display: 'Plus Jakarta Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --serif: 'Plus Jakarta Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --sans: 'Plus Jakarta Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --ease: cubic-bezier(.2, .8, .2, 1);
+  --container: 1160px;
+}}
 
-  --body-background-fill: var(--white); --background-fill-primary: var(--white); --background-fill-secondary: var(--navy-25);
-  --block-background-fill: var(--white); --block-border-color: var(--line); --border-color-primary: var(--line);
-  --block-radius: 14px; --block-shadow: none; --block-border-width: 1px;
-  --body-text-color: var(--ink); --body-text-color-subdued: var(--slate); --block-label-text-color: var(--slate);
-  --block-title-text-color: var(--ink); --block-info-text-color: var(--slate);
-  --color-accent: var(--navy-700); --color-accent-soft: var(--navy-50);
-  --link-text-color: var(--navy-700); --link-text-color-hover: var(--navy-950); --link-text-color-visited: var(--navy-700);
-  --button-primary-background-fill: var(--navy-700); --button-primary-background-fill-hover: var(--navy-950);
-  --button-primary-text-color: var(--white); --button-primary-border-color: var(--navy-700);
-  --button-secondary-background-fill: var(--white); --button-secondary-background-fill-hover: var(--navy-50);
-  --button-secondary-text-color: var(--navy-700); --button-secondary-border-color: #C8D2E1;
-  --button-large-radius: 999px; --button-small-radius: 999px;
-  --input-background-fill: var(--navy-25); --input-border-color: var(--line); --input-border-color-focus: var(--navy-600);
-  --checkbox-background-color-selected: var(--navy-700); --slider-color: var(--navy-700);
-  --font: var(--sans); --body-text-size: 16px;
-  max-width: none !important; padding: 0 !important; margin: 0 !important; background: var(--white); font-family: var(--sans);
-  overflow: clip !important; /* clip (bukan hidden) supaya sidebar sticky tetap menempel */
-}
-body { background: #FFFFFF; }
-.gradio-container, .gradio-container .prose { font-size: 16px; line-height: 1.6; color: var(--ink); }
-.gradio-container main, .gradio-container .main, .gradio-container .main.fillable { padding: 0 !important; max-width: none !important; }
-.gradio-container footer, footer.svelte-1rjryqp { display: none !important; }
-.ic { flex: none; vertical-align: -0.2em; }
-/* tepi sama rata: blok HTML Gradio tidak boleh menjorok 12px dibanding baris tombol */
-.workspace .html-container { padding-left: 0 !important; padding-right: 0 !important; }
-.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
-.gradio-container :focus-visible { outline: 3px solid var(--navy-700) !important; outline-offset: 2px !important; }
-.chat-side :focus-visible, .flow-band :focus-visible { outline-color: var(--gold-300) !important; }
-.gradio-container button, .gradio-container a { cursor: pointer; }
+html {{ scroll-behavior: smooth; }}
+html, body {{
+  background: var(--bg);
+  color: var(--ink);
+  overflow-x: clip;
+  scrollbar-color: var(--line-strong) var(--bg);
+  caret-color: var(--teal);
+}}
 
-/* ---------- cangkang: bar atas + area kerja ---------- */
-.shell { gap: 0 !important; min-height: 100vh; }
-.topbar { position: sticky; top: 0; z-index: 40; background: rgba(255,255,255,.94) !important; backdrop-filter: saturate(1.2) blur(8px);
-  border-bottom: 1px solid var(--line) !important; padding: 10px clamp(16px, 3.5vw, 56px) !important; gap: 12px !important;
-  align-items: center !important; flex-wrap: nowrap !important; border-radius: 0 !important; }
-.topbar > * { flex: 0 0 auto !important; min-width: 0 !important; }
-.topbar .brand-cell { flex: 1 1 auto !important; }
-.brand { display: flex; align-items: center; gap: 10px; }
-.brand-mark { width: 38px; height: 38px; border-radius: 10px; background: var(--gold-400); color: var(--navy-950); display: grid; place-items: center; flex: none;
-  font-family: var(--serif); font-weight: 700; font-size: 1.35rem; line-height: 1; }
-.brand-name { font-family: var(--serif); font-size: 1.3rem; font-weight: 600; color: var(--navy-950); line-height: 1.05; margin: 0; white-space: nowrap; }
-.brand-sub { font-size: .78rem; color: var(--slate); margin: 0; white-space: nowrap; }
-.topnav { gap: 2px !important; flex-wrap: nowrap !important; justify-content: flex-end !important; }
-.topnav > * { flex: 0 0 auto !important; min-width: 0 !important; }
-.topbar button.nav-btn { background: transparent !important; border: 0 !important; box-shadow: none !important; color: var(--slate) !important;
-  font-weight: 600 !important; font-size: .95rem !important; min-height: 44px; padding: 8px 14px !important; border-radius: 10px !important; position: relative; }
-.topbar button.nav-btn:hover { color: var(--navy-950) !important; background: var(--navy-25) !important; transform: none !important; }
-.topbar button.nav-btn.primary { color: var(--navy-950) !important; }
-.topbar button.nav-btn::after { content: ""; position: absolute; left: 14px; right: 14px; bottom: 4px; height: 2px; border-radius: 2px; background: var(--gold-400);
-  transform: scaleX(0); transition: transform 240ms var(--ease-ui); }
-.topbar button.nav-btn.primary::after { transform: scaleX(1); }
-.workspace { padding: 28px clamp(16px, 3.5vw, 56px) 40px !important; min-width: 0 !important; background: var(--white); }
-.side-note { background: var(--navy-25); border: 1px solid var(--line); border-radius: 12px; padding: 12px; font-size: .84rem; color: var(--slate); line-height: 1.5; }
-.side-note strong { color: var(--navy-950); font-weight: 600; }
-.side-note a { color: var(--navy-700); font-weight: 600; text-decoration: underline; }
-.chat-side .side-note a { color: var(--gold-300); }
-.side-note a:hover { color: var(--navy-950); }
-.chat-side .side-note a:hover { color: #fff; }
+::selection {{
+  background: var(--teal-soft);
+  color: var(--ink);
+}}
 
-/* ---------- halaman tanya: sidebar chat (riwayat) yang bisa dibuka-tutup ---------- */
-.chat-shell { gap: 24px !important; align-items: flex-start !important; flex-wrap: nowrap !important; }
-.chat-side { position: sticky; top: 84px; max-height: calc(100vh - 104px); overflow-y: auto; background: var(--navy-950) !important;
-  border-radius: 18px !important; padding: 16px 12px !important; gap: 10px !important; color: #DCE4F2; flex: 0 0 280px !important; width: 280px; }
-.chat-shell.side-closed .chat-side { display: none !important; }
-.side-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 2px 4px 6px; }
-.side-head .brand-name { color: #fff; font-size: 1.2rem; }
-.side-head .brand-sub { color: #9FB0CB; }
-.chat-side button.side-new { background: rgba(255,255,255,.08) !important; color: #fff !important; border: 1px solid rgba(255,255,255,.18) !important; font-weight: 700 !important;
-  min-height: 44px; border-radius: 12px !important; justify-content: flex-start !important; padding-left: 40px !important; position: relative; }
-.chat-side button.side-new::before { content: "+"; position: absolute; left: 16px; top: 50%; transform: translateY(-52%); font-size: 1.35rem; font-weight: 400; color: var(--gold-300); }
-.chat-side button.side-new:hover { background: rgba(255,255,255,.14) !important; }
-.side-search input, .side-search textarea { background: rgba(255,255,255,.07) !important; border: 1px solid rgba(255,255,255,.14) !important; color: #fff !important;
-  border-radius: 12px !important; min-height: 44px; padding-left: 38px !important;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%239FB0CB' stroke-width='2' stroke-linecap='round'%3E%3Ccircle cx='11' cy='11' r='7'/%3E%3Cpath d='M20 20l-3.5-3.5'/%3E%3C/svg%3E") !important;
-  background-repeat: no-repeat !important; background-position: 12px center !important; background-size: 16px !important; }
-.side-search input::placeholder, .side-search textarea::placeholder { color: #8FA0BD !important; }
-div.block.side-search, .side-search .block, .side-search label, .side-search .wrap { background: transparent !important; border: 0 !important; padding: 0 !important; box-shadow: none !important; }
-.side-label { font-size: .78rem; color: #8FA0BD; margin: 6px 6px 0; }
-.side-hist, .side-hist .wrap, .side-hist fieldset { background: transparent !important; border: 0 !important; padding: 0 !important; box-shadow: none !important; }
-.side-hist .wrap { display: flex !important; flex-direction: column !important; gap: 2px !important; }
-.side-hist label { background: transparent !important; border: 0 !important; color: #C9D3E4 !important; border-radius: 10px !important; padding: 10px 12px !important;
-  min-height: 44px; margin: 0 !important; width: 100%; box-shadow: none !important; cursor: pointer; line-height: 1.35; font-size: .9rem !important; }
-.side-hist label:hover { background: rgba(255,255,255,.06) !important; color: #fff !important; }
-.side-hist label.selected, .side-hist label:has(input:checked) { background: rgba(226,179,60,.16) !important; color: #fff !important; }
-.side-hist input[type="radio"] { position: absolute !important; width: 1px !important; height: 1px !important; margin: -1px !important; padding: 0 !important; border: 0 !important; overflow: hidden !important; clip: rect(0 0 0 0) !important; white-space: nowrap !important; opacity: 0 !important; }
-.side-hist label:has(input:focus-visible) { outline: 3px solid var(--gold-300) !important; outline-offset: 2px !important; }
-.side-empty { color: #8FA0BD; font-size: .86rem; margin: 2px 6px; }
-.chat-side button.side-del { background: transparent !important; border: 1px solid rgba(255,255,255,.14) !important; color: #9FB0CB !important;
-  font-weight: 500 !important; min-height: 44px; border-radius: 12px !important; }
-.chat-side button.side-del:hover { color: #fff !important; border-color: rgba(255,255,255,.3) !important; }
-.chat-side .side-note { background: rgba(255,255,255,.05); border-color: rgba(255,255,255,.1); color: #B9C6DA; }
-.chat-side .side-note strong { color: var(--gold-300); }
-.chat-main { min-width: 0 !important; }
-button.side-toggle, button.side-close { min-height: 44px; min-width: 44px !important; flex: none !important; padding: 0 14px 0 40px !important; position: relative; font-weight: 600 !important; }
-button.side-toggle::before { content: ""; position: absolute; left: 14px; top: 50%; width: 18px; height: 18px; margin-top: -9px; background: currentColor;
-  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round'%3E%3Crect x='3' y='4' width='18' height='16' rx='3'/%3E%3Cpath d='M9 4v16'/%3E%3C/svg%3E") center/contain no-repeat;
-          mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round'%3E%3Crect x='3' y='4' width='18' height='16' rx='3'/%3E%3Cpath d='M9 4v16'/%3E%3C/svg%3E") center/contain no-repeat; }
-.chat-side button.side-close { background: transparent !important; border: 0 !important; color: #9FB0CB !important; padding: 0 !important; width: 44px; }
-.chat-side button.side-close { font-size: 0 !important; }
-.chat-side button.side-close::before { content: "×"; font-size: 1.6rem; line-height: 1; position: static; }
-.side-top { flex-wrap: nowrap !important; align-items: center !important; justify-content: space-between !important; gap: 4px !important; }
-.side-top > *:first-child { flex: 1 1 auto !important; min-width: 0 !important; }
-@media (min-width: 821px) { .chat-side button.side-close { display: none !important; } }
-.chat-side button.side-close:hover { color: #fff !important; }
-.side-backdrop { display: none; }
+.gradio-container {{
+  --body-background-fill: var(--bg);
+  --background-fill-primary: var(--bg);
+  --background-fill-secondary: var(--surface-2);
+  --block-background-fill: var(--surface);
+  --block-border-color: var(--line);
+  --border-color-primary: var(--line);
+  --block-radius: 8px;
+  --block-shadow: none;
+  --block-border-width: 1px;
+  --body-text-color: var(--ink);
+  --body-text-color-subdued: var(--muted);
+  --block-label-text-color: var(--muted);
+  --block-title-text-color: var(--ink);
+  --block-info-text-color: var(--muted);
+  --color-accent: var(--teal);
+  --color-accent-soft: var(--teal-soft);
+  --link-text-color: var(--teal);
+  --link-text-color-hover: var(--teal-hover);
+  --link-text-color-visited: var(--teal);
+  --button-primary-background-fill: var(--teal);
+  --button-primary-background-fill-hover: var(--teal-hover);
+  --button-primary-text-color: #FFFFFF;
+  --button-primary-border-color: var(--teal);
+  --button-secondary-background-fill: var(--surface);
+  --button-secondary-background-fill-hover: var(--surface-2);
+  --button-secondary-text-color: var(--ink);
+  --button-secondary-border-color: var(--line-strong);
+  --button-large-radius: 6px;
+  --button-small-radius: 6px;
+  --input-background-fill: var(--surface);
+  --input-border-color: var(--line-strong);
+  --input-border-color-focus: var(--teal);
+  --input-radius: 6px;
+  --checkbox-background-color-selected: var(--teal);
+  --slider-color: var(--teal);
+  --font: var(--sans);
+  --body-text-size: 16px;
+  max-width: none !important;
+  padding: 0 !important;
+  margin: 0 !important;
+  background: var(--bg) !important;
+  font-family: var(--sans) !important;
+  overflow-x: clip !important;
+}}
 
-/* sembunyikan header tab bawaan: navigasi lewat sidebar */
-.main-tabs > .tab-wrapper, .main-tabs [role="tablist"] { display: none !important; }
-.main-tabs { border: 0 !important; padding: 0 !important; background: none !important; }
-.main-tabs > .tabitem, .main-tabs .tabitem { padding: 0 !important; border: 0 !important; background: none !important; }
+.gradio-container,
+.gradio-container .prose {{
+  font-family: var(--sans);
+  font-size: 16px;
+  line-height: 1.6;
+  color: var(--ink-2);
+}}
 
-/* ---------- gerak (aturan taste-skill: entrance sekali, hover/press, loop di dalam visual) ---------- */
-.gradio-container { --m-in: 150ms; --m-out: 120ms; --m-press: 90ms; --m-cycle: 3.2s;
-  --ease-ui: cubic-bezier(.2,.8,.2,1); --ease-enter: cubic-bezier(.22,1,.36,1); }
-@keyframes rise { from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: none; } }
-@keyframes lineup { from { transform: translateY(105%); } to { transform: none; } }
-@keyframes settle { from { opacity: .001; transform: scale(.98); } to { opacity: 1; transform: none; } }
-/* entrance hanya sekali per kunjungan: setelah html.m-entered tidak diputar ulang saat pindah halaman */
-html:not(.m-entered) .hero-grid .ln > span { display: inline-block; animation: lineup 700ms var(--ease-enter) both; }
-html:not(.m-entered) .hero-grid .ln:nth-child(2) > span { animation-delay: 80ms; }
-html:not(.m-entered) .hero-grid .ln:nth-child(3) > span { animation-delay: 160ms; }
-html:not(.m-entered) .hero-grid .enter { animation: rise 520ms var(--ease-enter) both; }
-html:not(.m-entered) .hero-grid .enter-1 { animation-delay: 420ms; }
-html:not(.m-entered) .hero-grid .enter-2 { animation-delay: 480ms; }
-html:not(.m-entered) .hero-grid .enter-3 { animation-delay: 540ms; }
-html:not(.m-entered) .hero-grid .frame { animation: settle 900ms 120ms var(--ease-enter) both; }
+.gradio-container main,
+.gradio-container .main,
+.gradio-container .main.fillable {{
+  padding: 0 !important;
+  max-width: none !important;
+  background: var(--bg) !important;
+}}
 
-/* hover dan press: tombol naik 1px, tekan turun 1px + skala .985; hanya pointer halus */
-.gradio-container button { transition: background-color var(--m-out) var(--ease-ui), border-color var(--m-out) var(--ease-ui),
-  color var(--m-out) var(--ease-ui), transform var(--m-out) var(--ease-ui), box-shadow var(--m-out) var(--ease-ui) !important; }
-@media (hover: hover) and (pointer: fine) {
-  .workspace button:not(:disabled):hover { transform: translateY(-1px); transition-duration: var(--m-in) !important; }
-  .workspace button.primary:not(:disabled):hover { background: color-mix(in srgb, var(--navy-700) 86%, var(--navy-950)) !important; }
-  .ref a:hover { transform: translateY(-2px); border-color: var(--navy-600) !important; box-shadow: 0 6px 24px rgba(14,31,59,.10) !important; }
-}
-.workspace button:not(:disabled):active { transform: translateY(1px) scale(.985) !important; transition-duration: var(--m-press) !important; }
-.ref a { transition: transform 180ms var(--ease-ui), border-color 180ms var(--ease-ui), box-shadow 180ms var(--ease-ui) !important; }
+.gradio-container > footer,
+footer.svelte-1rjryqp,
+footer.svelte-zxu34v {{
+  display: none !important;
+}}
 
-/* ---------- beranda: layar 1, hero ---------- */
-.hero-grid { min-height: calc(100vh - 68px); align-items: center !important; gap: clamp(24px, 4vw, 64px) !important; flex-wrap: nowrap !important; }
-.hero-copy { gap: 0 !important; }
-.hero h1 { font-family: var(--serif); font-weight: 400; font-size: clamp(2.5rem, 4.6vw, 4.2rem); line-height: 1.06; letter-spacing: -0.015em;
-  color: var(--navy-950); margin: 0 0 20px; max-width: 15ch; }
-.hero h1 .ln { display: block; overflow: hidden; padding-bottom: .06em; }
-.hero p.lead { font-size: 1.12rem; color: var(--slate); max-width: 46ch; margin: 0 0 26px; }
-.hero p.lead b { color: var(--navy-950); font-weight: 600; }
-.hero-actions { margin-top: 14px !important; gap: 10px !important; flex-wrap: wrap !important; }
-.hero-actions > * { flex: 0 0 auto !important; }
-.hero-actions button { min-height: 44px; }
+.ic {{ flex: none; vertical-align: -0.2em; }}
+.workspace .html-container,
+.workspace .prose {{ padding-left: 0 !important; padding-right: 0 !important; }}
+.sr-only {{ position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }}
+.gradio-container :focus-visible {{ outline: 2px solid var(--teal-light) !important; outline-offset: 2px !important; }}
+.gradio-container button, .gradio-container a {{ cursor: pointer; }}
+.gradio-container button {{
+  font-family: var(--sans) !important;
+  box-shadow: none !important;
+  transition: background-color 150ms var(--ease), border-color 150ms var(--ease), color 150ms var(--ease), transform 150ms var(--ease) !important;
+}}
+.gradio-container button:active:not(:disabled) {{ transform: translateY(1px); }}
 
-.frame { background: var(--white); border: 1px solid var(--line); border-radius: 20px; overflow: hidden; position: relative;
-  box-shadow: 0 1px 2px rgba(14,31,59,.06), 0 28px 60px -32px rgba(14,31,59,.45); }
-.frame-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--line); background: var(--navy-25); }
-.frame-bar .mode-pill { font-size: .8rem; padding: 4px 10px; }
-.frame-bar .who { font-size: .8rem; color: var(--slate); }
-.frame-body { padding: 18px 18px 64px; display: grid; gap: 12px; }
-.fq { justify-self: end; max-width: 86%; background: var(--navy-700); color: #fff; border-radius: 16px 16px 4px 16px; padding: 10px 14px; font-size: .95rem; line-height: 1.5; }
-.fstatus { display: flex; align-items: center; gap: 10px; font-size: .9rem; color: var(--navy-700); font-weight: 600; }
-.fstatus .spin, .fstatus .ok { width: 16px; height: 16px; flex: none; }
-.fstatus .spin { border: 2px solid var(--navy-50); border-top-color: var(--navy-700); border-radius: 50%; }
-.fstatus .ok { color: #1E7A4A; }
-.fstatus .lbl-done { display: none; }
-.frefs { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
-.frefs li { display: flex; gap: 10px; align-items: flex-start; border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; background: #fff; font-size: .9rem; line-height: 1.35; color: var(--navy-950); font-weight: 600; }
-.frefs li .p { flex: none; background: var(--gold-100); color: var(--gold-800); border-radius: 999px; padding: 1px 8px; font-size: .74rem; font-weight: 700; margin-top: 1px; }
-.fans { border-left: 3px solid var(--gold-400); background: var(--navy-25); border-radius: 10px; padding: 10px 12px; }
-.fans-l { margin: 0 0 2px; font-size: .78rem; font-weight: 700; color: var(--navy-700); text-transform: uppercase; letter-spacing: .04em; }
-.fans-t { margin: 0; font-size: .9rem; line-height: 1.4; color: var(--navy-950); }
-.pause { position: absolute; right: 12px; bottom: 12px; width: 44px; height: 44px; border-radius: 50%; border: 1px solid var(--line); background: #fff;
-  display: grid; place-items: center; color: var(--navy-700); cursor: pointer; }
-.pause .i-play { display: none; }
-.frame.paused .pause .i-play { display: block; } .frame.paused .pause .i-pause { display: none; }
+/* ---------- Shell & Topbar (Integrated in dark hero on Beranda, crisp white bar on other tabs) ---------- */
+.shell {{ gap: 0 !important; min-height: 100dvh; background: var(--bg); position: relative; }}
+.topbar-wrap {{
+  position: sticky; top: 0; z-index: 50;
+  background: var(--hero-bg) !important;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.14) !important;
+  padding: 0 !important; gap: 0 !important;
+}}
+.shell.is-tanya .topbar-wrap {{ display: none !important; }}
+.shell.is-home .topbar-wrap {{
+  position: fixed; top: 0; left: 0; right: 0; z-index: 50;
+  background: rgba(19, 28, 38, 0.22) !important;
+  backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.14) !important;
+  transition: background-color 180ms var(--ease), border-color 180ms var(--ease);
+}}
+.shell.is-home .topbar-wrap.is-scrolled,
+.shell:not(.is-home):not(.is-tanya) .topbar-wrap {{
+  position: fixed; top: 0; left: 0; right: 0; z-index: 50;
+  background: rgba(255, 255, 255, 0.94) !important;
+  backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
+  border-bottom: 1px solid var(--line) !important;
+}}
+.topbar {{
+  width: 100%; max-width: var(--container); margin-inline: auto !important;
+  padding: 0 clamp(20px, 4vw, 48px) !important;
+  min-height: 68px !important;
+  gap: 16px !important; align-items: stretch !important; flex-wrap: nowrap !important;
+  background: transparent !important; border: 0 !important;
+}}
+.topbar > * {{ flex: 0 0 auto !important; min-width: 0 !important; }}
+.topbar .brand-cell {{ flex: 1 1 auto !important; display: flex !important; align-items: center !important; }}
+.brand {{
+  display: inline-flex; align-items: baseline; gap: 8px;
+  cursor: pointer; user-select: none;
+  background: transparent; padding: 8px 0;
+}}
+.brand-glyph {{
+  font-family: var(--sans); font-weight: 700; font-size: 1.45rem; line-height: 1;
+  color: var(--teal-light); letter-spacing: -0.02em;
+}}
+.brand-name {{
+  font-family: var(--sans); font-size: 1.25rem; font-weight: 700;
+  color: #FFFFFF; line-height: 1; letter-spacing: -0.025em; margin: 0; white-space: nowrap;
+  text-shadow: 0 1px 12px rgba(10, 16, 24, 0.4);
+}}
+.shell.is-home .topbar-wrap.is-scrolled .brand-glyph,
+.shell:not(.is-home):not(.is-tanya) .topbar-wrap .brand-glyph {{ color: var(--teal); }}
+.shell.is-home .topbar-wrap.is-scrolled .brand-name,
+.shell:not(.is-home):not(.is-tanya) .topbar-wrap .brand-name {{ color: var(--ink); text-shadow: none; }}
 
-/* loop app-frame: satu siklus 3,2 dtk, mulai dari gambar jadi, 15% terakhir menahan gambar jadi, reset meredup (tidak kosong) */
-@keyframes f-spin { to { transform: rotate(360deg); } }
-@keyframes f-status { 0%, 22% { opacity: 1; } 26%, 100% { opacity: 0; } }
-@keyframes f-done { 0%, 22% { opacity: 0; } 26%, 100% { opacity: 1; } }
-@keyframes f-row1 { 0%, 30% { opacity: .35; } 38%, 100% { opacity: 1; } }
-@keyframes f-row2 { 0%, 50% { opacity: .35; } 58%, 100% { opacity: 1; } }
-@keyframes f-row3 { 0%, 70% { opacity: .35; } 78%, 100% { opacity: 1; } }
-.frame.live .fstatus .spin { animation-name: f-spin; animation-duration: 1s; animation-timing-function: linear; animation-iteration-count: infinite; }
-.frame.live .st-run { animation-name: f-status; animation-duration: var(--m-cycle); animation-timing-function: linear; animation-iteration-count: infinite; }
-.frame.live .st-done { animation-name: f-done; animation-duration: var(--m-cycle); animation-timing-function: linear; animation-iteration-count: infinite; }
-.frame.live .frefs li:nth-child(1) { animation-name: f-row1; animation-duration: var(--m-cycle); animation-timing-function: linear; animation-iteration-count: infinite; }
-.frame.live .frefs li:nth-child(2) { animation-name: f-row2; animation-duration: var(--m-cycle); animation-timing-function: linear; animation-iteration-count: infinite; }
-.frame.live .frefs li:nth-child(3) { animation-name: f-row3; animation-duration: var(--m-cycle); animation-timing-function: linear; animation-iteration-count: infinite; }
-.frame.live .fans { animation: f-done var(--m-cycle) linear infinite; }
-.fstack { display: grid; } .fstack > * { grid-area: 1 / 1; }
-.frame:not(.live) .st-run { opacity: 0; }
-.frame.paused * { animation-play-state: paused !important; }
+.topnav {{ gap: 4px !important; flex-wrap: nowrap !important; justify-content: flex-end !important; align-items: stretch !important; }}
+.topnav > * {{ flex: 0 0 auto !important; min-width: 0 !important; }}
+.topbar button.nav-btn {{
+  background: transparent !important; border: 0 !important; border-bottom: 2px solid transparent !important;
+  color: rgba(240, 246, 250, 0.80) !important; border-radius: 0 !important;
+  font-weight: 500 !important; font-size: .94rem !important; min-height: 68px; padding: 0 14px !important;
+  white-space: nowrap !important; letter-spacing: -0.01em;
+  text-shadow: 0 1px 10px rgba(10, 16, 24, 0.35);
+}}
+.topbar button.nav-btn:hover {{ color: #FFFFFF !important; background: transparent !important; }}
+.topbar button.nav-btn.primary {{
+  color: #FFFFFF !important; font-weight: 600 !important;
+  border-bottom-color: var(--teal-light) !important; background: transparent !important;
+}}
+.shell.is-home .topbar-wrap.is-scrolled button.nav-btn,
+.shell:not(.is-home):not(.is-tanya) .topbar-wrap button.nav-btn {{
+  color: var(--muted) !important; text-shadow: none;
+}}
+.shell.is-home .topbar-wrap.is-scrolled button.nav-btn:hover,
+.shell:not(.is-home):not(.is-tanya) .topbar-wrap button.nav-btn:hover {{ color: var(--ink) !important; }}
+.shell.is-home .topbar-wrap.is-scrolled button.nav-btn.primary,
+.shell:not(.is-home):not(.is-tanya) .topbar-wrap button.nav-btn.primary {{
+  color: var(--ink) !important; border-bottom-color: var(--teal) !important;
+}}
 
-/* ---------- beranda: layar 2, pita navy + diagram (momen halaman) ---------- */
-.flow-band { background: var(--navy-950); color: #DCE4F2; border-radius: 24px; padding: clamp(28px, 4vw, 56px); margin-top: 24px; }
-.flow-band h2 { font-family: var(--serif); font-weight: 400; color: #fff; font-size: clamp(1.8rem, 3vw, 2.6rem); line-height: 1.12; margin: 0 0 12px; max-width: 22ch; }
-.flow-band h2 .muted { color: #8FA0BD; }
-.flow-band p.sub { color: #B9C6DA; max-width: 60ch; margin: 0 0 28px; font-size: 1.05rem; }
-.dg { width: 100%; height: auto; display: block; }
-.dg .edge { fill: none; stroke: rgba(255,255,255,.22); stroke-width: 1.5; }
-.dg .pulse { fill: none; stroke: url(#comet); stroke-width: 3; stroke-linecap: round; stroke-dasharray: 14 100; stroke-dashoffset: 114; opacity: 0; }
-.dg .node rect { fill: #13284A; stroke: rgba(255,255,255,.16); }
-.dg .node.core rect { fill: #1F3D6E; stroke: var(--gold-400); }
-.dg .node text.t { fill: #fff; font: 600 15px var(--sans); }
-.dg .node text.m { fill: #9FB0CB; font: 500 12.5px var(--sans); }
-.dg .node.end rect { fill: var(--gold-400); stroke: var(--gold-400); }
-.dg .node.end text.t { fill: var(--navy-950); } .dg .node.end text.m { fill: #4D3A08; }
-@keyframes comet { 0% { stroke-dashoffset: 114; opacity: 0; } 4% { opacity: 1; } 34% { stroke-dashoffset: 0; opacity: 1; } 40%, 100% { stroke-dashoffset: 0; opacity: 0; } }
-.flow-band.live .dg .pulse { animation-name: comet; animation-duration: var(--m-cycle); animation-timing-function: linear; animation-iteration-count: infinite; animation-delay: calc(var(--d) * 1s); }
-.flow-band { position: relative; }
-.flow-band .pause { background: transparent !important; border-color: rgba(255,255,255,.25) !important; color: #fff !important; right: 18px; bottom: 18px; }
-.flow-band.paused * { animation-play-state: paused !important; }
-.flow-list { display: none; margin: 0; padding: 0; list-style: none; counter-reset: f; }
-.flow-list li { counter-increment: f; display: flex; gap: 12px; align-items: baseline; padding: 10px 0; border-top: 1px solid rgba(255,255,255,.12); color: #fff; font-weight: 600; }
-.flow-list li::before { content: counter(f); color: var(--gold-400); font-family: var(--serif); font-size: 1.3rem; min-width: 18px; }
-.flow-list li span { display: block; color: #9FB0CB; font-weight: 400; font-size: .92rem; }
+.workspace {{
+  width: 100%; max-width: none !important; margin: 0 !important; padding: 0 !important;
+  min-width: 0 !important; background: transparent !important;
+}}
+.main-tabs > .tab-wrapper, .main-tabs [role="tablist"] {{ display: none !important; }}
+.main-tabs, .main-tabs > .tabitem, .main-tabs .tabitem {{ padding: 0 !important; border: 0 !important; background: transparent !important; gap: 0 !important; }}
 
-/* ---------- beranda: layar 3, penutup ---------- */
-.close-sec { padding: clamp(48px, 9vh, 96px) 0 24px; }
-.close-sec h2 { font-family: var(--serif); font-weight: 400; color: var(--navy-950); font-size: clamp(2rem, 3.6vw, 3.2rem); line-height: 1.1; margin: 0 0 14px; max-width: 20ch; }
-.close-sec h2 .muted { color: #8A95A8; }
-.close-sec p.sub { color: var(--slate); max-width: 58ch; margin: 0; font-size: 1.05rem; }
-.close-sec a { color: var(--navy-700); font-weight: 600; text-decoration: underline; }
-.close-band .close-sec a { color: var(--navy-950); }
-.close-actions { margin-top: 26px !important; }
-.close-actions > * { flex: 0 0 auto !important; }
-.close-actions button { min-height: 48px; }
-.foot { margin-top: 40px; padding-top: 16px; border-top: 1px solid var(--line); color: var(--slate); font-size: .85rem; }
+/* Inner container for non-Beranda tabs */
+.tab-inner {{
+  width: 100%; max-width: var(--container); margin-inline: auto !important;
+  padding: 28px clamp(20px, 4vw, 48px) 56px !important;
+}}
+.tab-inner.tanya-inner {{
+  max-width: none !important; width: 100% !important; margin: 0 !important; padding: 0 !important;
+}}
 
-.askbar { background: var(--navy-25) !important; border: 1px solid var(--line) !important; border-radius: 20px !important;
-  padding: 10px 10px 10px 18px !important; gap: 10px !important; align-items: flex-end !important; flex-wrap: nowrap !important;
-  box-shadow: 0 1px 0 rgba(14,31,59,.03), 0 12px 32px -18px rgba(14,31,59,.35); transition: border-color .15s var(--ease), box-shadow .15s var(--ease); }
-.askbar:focus-within { border-color: var(--navy-600) !important; box-shadow: 0 0 0 4px rgba(42,79,138,.12), 0 12px 32px -18px rgba(14,31,59,.35); }
-.askbar textarea { background: transparent !important; border: 0 !important; box-shadow: none !important; font-size: 1.1rem !important; line-height: 1.5 !important; padding: 8px 0 !important; }
-.askbar textarea::placeholder, .askbar input::placeholder { color: var(--slate) !important; opacity: 1 !important; }
-.askbar .block, .askbar label, .askbar .wrap { background: transparent !important; border: 0 !important; box-shadow: none !important; padding: 0 !important; }
-.askbar button.send { min-height: 48px; min-width: 104px !important; flex: none !important; font-weight: 600 !important; }
-.hero-ask { max-width: 640px; margin-top: 0 !important; }
+/* ---------- Beranda 1: Full-Bleed Dark Judicial-Slate Hero ---------- */
+@keyframes berandaFadeIn {{
+  from {{ opacity: 0; }}
+  to {{ opacity: 1; }}
+}}
+@keyframes heroPhotoPulse {{
+  0%, 100% {{ opacity: 0.42; }}
+  50% {{ opacity: 0.62; }}
+}}
+.hero-bleed {{
+  position: relative; width: 100%; overflow: hidden;
+  background: var(--hero-bg) !important;
+  min-height: clamp(640px, 92dvh, 920px);
+  display: flex !important; flex-direction: column !important; justify-content: center !important;
+  padding: clamp(128px, 16vh, 176px) clamp(20px, 4vw, 48px) clamp(92px, 12vh, 136px) !important;
+  gap: 0 !important;
+  animation: berandaFadeIn 180ms var(--ease) both;
+}}
+.hero-bg-layer,
+.hero-bg-layer .html-container,
+.hero-bg-layer .prose,
+.hero-bg-layer .wrap {{
+  position: absolute !important; inset: 0 !important; width: 100% !important; height: 100% !important;
+  max-width: none !important; margin: 0 !important; padding: 0 !important; border: 0 !important;
+  z-index: 0 !important; pointer-events: none !important;
+}}
+.hero-bg-photo {{
+  position: absolute !important; inset: 0 !important; z-index: 0 !important; pointer-events: none;
+  background-image: url("{_HERO_BG_URI}") !important;
+  background-size: cover !important; background-position: center 45% !important;
+  animation: heroPhotoPulse 8s ease-in-out infinite;
+}}
+.hero-bg-scrim {{
+  position: absolute !important; inset: 0 !important; z-index: 1 !important; pointer-events: none;
+  background: linear-gradient(180deg, rgba(19, 28, 38, 0.35) 0%, rgba(19, 28, 38, 0.55) 50%, rgba(19, 28, 38, 0.90) 100%) !important;
+}}
+.hero-inner {{
+  position: relative; z-index: 2;
+  width: 100%; max-width: var(--container); margin-inline: auto !important;
+  display: flex !important; flex-direction: row !important; align-items: flex-start !important;
+  gap: clamp(28px, 5vw, 72px) !important;
+  background: transparent !important; padding: 0 !important;
+}}
+.hero-glyph-col {{ flex: 0 0 auto !important; width: auto !important; min-width: 0 !important; background: transparent !important; padding-top: 4px; }}
+.hero-glyph {{
+  display: block; font-family: var(--sans); font-weight: 700;
+  font-size: clamp(104px, 13vw, 176px); line-height: 0.88; letter-spacing: -0.04em;
+  color: var(--teal-light); user-select: none;
+  background: transparent; border: 0; padding: 0;
+}}
+.hero-stack-col {{
+  flex: 1 1 0% !important; min-width: 0 !important; max-width: 740px;
+  gap: 0 !important; background: transparent !important; padding: 0 !important;
+}}
+.hero-copy-block h1 {{
+  font-family: var(--sans); font-weight: 700;
+  font-size: clamp(2.4rem, 4.6vw, 3.75rem); line-height: 1.06; letter-spacing: -0.032em;
+  color: #FFFFFF; margin: 0 0 22px; max-width: 20ch; text-wrap: balance;
+  text-shadow: 0 1px 16px rgba(10, 16, 24, 0.35);
+}}
+.hero-copy-block p.hero-sub {{
+  font-size: clamp(1.06rem, 1.45vw, 1.24rem); font-weight: 400; line-height: 1.64;
+  color: #E2ECF3; max-width: 54ch; margin: 0 0 34px;
+  text-shadow: 0 1px 12px rgba(10, 16, 24, 0.35);
+}}
+.hero-ctas {{
+  display: flex !important; flex-direction: row !important; gap: 12px !important; flex-wrap: wrap !important;
+  align-items: center !important; justify-content: flex-start !important;
+  width: fit-content !important; background: transparent !important; padding: 0 !important;
+}}
+.hero-ctas > *,
+.hero-ctas .block {{
+  flex: 0 0 auto !important; width: auto !important; min-width: 0 !important;
+  background: transparent !important; border: 0 !important; padding: 0 !important; margin: 0 !important;
+}}
+.hero-ctas button.hero-cta-primary {{
+  background: var(--teal) !important; color: #FFFFFF !important;
+  border: 1px solid var(--teal) !important; border-radius: 0 !important;
+  font-weight: 600 !important; font-size: .98rem !important; letter-spacing: -0.01em;
+  min-height: 52px !important; padding: 0 28px !important; white-space: nowrap !important;
+}}
+.hero-ctas button.hero-cta-primary:hover:not(:disabled) {{
+  background: var(--teal-hover) !important; border-color: var(--teal-hover) !important;
+}}
+a.hero-cta-secondary {{
+  display: inline-flex; align-items: center; justify-content: center;
+  min-height: 52px; padding: 0 26px;
+  background: transparent; color: #FFFFFF !important;
+  border: 1px solid rgba(255, 255, 255, 0.46); border-radius: 0;
+  font-weight: 500; font-size: .98rem; letter-spacing: -0.01em;
+  text-decoration: none !important; white-space: nowrap;
+  transition: border-color 150ms var(--ease), background-color 150ms var(--ease);
+}}
+a.hero-cta-secondary:hover {{
+  border-color: #FFFFFF; background: rgba(255, 255, 255, 0.08);
+}}
 
-.chips { flex-wrap: wrap !important; gap: 10px !important; margin-top: 14px !important; }
-.chips > * { flex: 0 1 auto !important; min-width: 0 !important; }
-.chips button.chip { position: relative; display: block !important;
-  min-height: 44px; padding: 8px 36px 8px 16px !important; font-size: .93rem !important; font-weight: 500 !important; white-space: normal; text-align: left;
-  background: var(--white) !important; border: 1px solid var(--line) !important; color: var(--ink) !important; border-radius: 999px !important; }
-.chips button.chip::after { content: ""; position: absolute; right: 14px; top: 50%; margin-top: -6px; width: 12px; height: 12px; background: var(--navy-600);
-  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 19V5M5 12l7-7 7 7'/%3E%3C/svg%3E") center/contain no-repeat;
-          mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 19V5M5 12l7-7 7 7'/%3E%3C/svg%3E") center/contain no-repeat; }
-.chips button.chip:hover { border-color: var(--navy-600) !important; background: var(--navy-25) !important; }
+/* ---------- Beranda 2: "Apa itu Asas?" (Crisp white, asymmetric 5 / 7 split) ---------- */
+.band-white {{
+  width: 100%; background: var(--bg) !important;
+  padding: clamp(56px, 7vw, 88px) clamp(20px, 4vw, 48px) !important;
+  gap: 0 !important;
+}}
+.band-inner {{
+  width: 100%; max-width: var(--container); margin-inline: auto !important;
+  background: transparent !important; padding: 0 !important; gap: 0 !important;
+}}
+.asym-grid {{
+  display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+  gap: 24px 56px; align-items: start;
+}}
+.asym-left h2 {{
+  font-family: var(--sans); font-weight: 700;
+  font-size: clamp(1.65rem, 2.8vw, 2.25rem); line-height: 1.15; letter-spacing: -0.028em;
+  color: var(--ink); margin: 0;
+}}
+.asym-right p.about-lead {{
+  font-size: 1.05rem; line-height: 1.68; color: var(--ink-2);
+  margin: 0 0 14px; max-width: 62ch;
+}}
+.asym-right p.about-sub {{
+  font-size: .96rem; line-height: 1.65; color: var(--muted);
+  margin: 0; max-width: 62ch;
+}}
+.metric-strip {{
+  margin-top: 32px; padding-top: 24px; border-top: 1px solid var(--line);
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 20px;
+}}
+.metric-v {{
+  display: block; font-size: clamp(1.35rem, 2.2vw, 1.7rem); font-weight: 700;
+  letter-spacing: -0.025em; color: var(--ink); line-height: 1.1; font-variant-numeric: tabular-nums;
+}}
+.metric-l {{ display: block; font-size: .86rem; font-weight: 400; color: var(--muted); margin-top: 5px; }}
 
-.band { background: var(--navy-950); color: #E6ECF6; border-radius: 20px; padding: 28px clamp(20px, 3vw, 40px); margin-top: 40px;
-  display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 28px; align-items: center; }
-.band p.big { font-family: var(--serif); font-weight: 300; font-size: clamp(1.35rem, 2.2vw, 1.9rem); line-height: 1.25; margin: 0; color: #fff; }
-.band p.big b { font-weight: 600; color: var(--gold-300); }
-.band ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; }
-.band li { display: flex; gap: 10px; align-items: flex-start; color: #D2DBEA; }
-.band li .ic { color: var(--gold-400); margin-top: 3px; }
+/* ---------- Beranda 3: "Sumber Dataset & Metodologi" (Neutral slate 5/7 asymmetric band) ---------- */
+.band-slate {{
+  width: 100%; background: #F4F6F8 !important;
+  border-top: 1px solid var(--line); border-bottom: 1px solid var(--line);
+  padding: clamp(56px, 7vw, 88px) clamp(20px, 4vw, 48px) !important;
+  scroll-margin-top: 72px;
+  gap: 0 !important;
+}}
+.band-teal {{
+  width: 100%; background: #EBF3F4 !important;
+  border-top: 1px solid var(--teal-border); border-bottom: 1px solid var(--teal-border);
+  padding: clamp(56px, 7vw, 88px) clamp(20px, 4vw, 48px) !important;
+  gap: 0 !important;
+}}
+#apa-itu-asas {{ scroll-margin-top: 72px; }}
+.method-left-intro {{
+  font-size: .98rem; line-height: 1.65; color: var(--muted);
+  margin: 14px 0 20px; max-width: 38ch;
+}}
+.eval-inline {{
+  font-size: .92rem; font-weight: 600; color: var(--ink);
+  font-variant-numeric: tabular-nums; margin: 0;
+  padding-top: 16px; border-top: 1px solid var(--line); max-width: 38ch;
+}}
+.eval-inline span {{ color: var(--teal); font-weight: 700; }}
+.method-stack {{ display: flex; flex-direction: column; gap: 36px; }}
+.ruled-block {{
+  border-top: 1px solid var(--line-strong); padding-top: 20px;
+}}
+.ruled-block h3 {{
+  font-family: var(--sans); font-size: 1.06rem; font-weight: 700; letter-spacing: -0.015em;
+  color: var(--ink); margin: 0 0 10px;
+}}
+.ruled-block > p {{
+  font-size: .95rem; line-height: 1.65; color: var(--ink-2); margin: 0; max-width: 64ch;
+}}
+.method-cols {{
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 20px 24px;
+  margin-top: 14px;
+}}
+.method-col {{
+  border-top: 1px solid var(--line); padding-top: 14px;
+}}
+.method-col h4 {{
+  font-family: var(--sans); font-size: .94rem; font-weight: 700; letter-spacing: -0.01em;
+  color: var(--ink); margin: 0 0 8px;
+}}
+.method-col p {{
+  font-size: .9rem; line-height: 1.6; color: var(--muted); margin: 0;
+}}
 
-.split { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); margin-top: 36px; border-top: 1px solid var(--line); }
-.split > div { padding: 22px 24px 4px 0; }
-.split > div + div { padding-left: 24px; border-left: 1px solid var(--line); }
-.split h3 { font-family: var(--serif); font-weight: 600; font-size: 1.25rem; color: var(--navy-950); margin: 0 0 6px; }
-.split p { color: var(--slate); margin: 0; max-width: 42ch; }
+/* ---------- Beranda 4: "Pertanyaan yang paling sering dicari" (White band + hairline list) ---------- */
+.band-topics {{
+  width: 100%; background: var(--bg) !important;
+  padding: clamp(56px, 7vw, 88px) clamp(20px, 4vw, 48px) !important;
+  gap: 0 !important;
+}}
+.topics-split {{
+  width: 100%; max-width: var(--container); margin-inline: auto !important;
+  padding: 0 !important;
+  display: grid !important; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+  gap: 28px 56px !important; align-items: start !important;
+  background: transparent !important;
+}}
+.topics-left {{ gap: 14px !important; min-width: 0 !important; background: transparent !important; padding: 0 !important; }}
+.topics-left h2 {{
+  font-family: var(--sans); font-weight: 700;
+  font-size: clamp(1.65rem, 2.8vw, 2.25rem); line-height: 1.15; letter-spacing: -0.028em;
+  color: var(--ink); margin: 0 0 12px; max-width: 16ch; text-wrap: balance;
+}}
+.topics-left p {{
+  font-size: .98rem; line-height: 1.62; color: var(--muted); margin: 0 0 8px; max-width: 38ch;
+}}
+.topics-left button.open-chat-link {{
+  align-self: flex-start !important; width: auto !important; min-height: 44px !important;
+  padding: 8px 0 !important; margin: 0 !important;
+  background: transparent !important; border: 0 !important; border-radius: 0 !important;
+  color: var(--teal) !important; font-weight: 600 !important; font-size: .96rem !important;
+  letter-spacing: -0.01em; text-align: left !important;
+}}
+.topics-left button.open-chat-link:hover {{ color: var(--teal-hover) !important; text-decoration: underline; text-underline-offset: 0.2em; }}
 
-/* ---------- tanya ---------- */
-.ask-top { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 4px; }
-.ask-top { flex-wrap: nowrap !important; }
-.ask-top > * { flex: 0 1 auto !important; min-width: 0 !important; width: auto !important; }
-.mode-pill { white-space: nowrap; display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: 999px; background: var(--navy-50); color: var(--navy-700); font-weight: 600; font-size: .88rem; }
-.mode-pill .tag { background: var(--gold-400); color: var(--navy-950); border-radius: 999px; padding: 1px 8px; font-size: .78rem; font-weight: 700; }
-.ask-layout { gap: 28px !important; align-items: flex-start !important; flex-wrap: nowrap !important; }
-.refs-col { background: var(--navy-25); border: 1px solid var(--line) !important; border-radius: 18px !important; padding: 20px !important; }
-.chat-history { min-height: 300px; overflow-y: auto; border: 1px solid var(--line) !important; border-radius: 18px !important; background: var(--navy-25) !important; padding: clamp(16px, 3vw, 30px) !important; }
-.chat-history .message { font-size: 1rem !important; line-height: 1.7 !important; }
-.chat-history .message.user { background: var(--navy-700) !important; color: white !important; border-radius: 18px 18px 4px 18px !important; }
-.chat-history .message.user, .chat-history .message.user * { color: #FFFFFF !important; }
-.chat-history .message.bot { background: white !important; color: var(--ink) !important; border: 1px solid var(--line) !important; border-radius: 18px 18px 18px 4px !important; }
-.chat-tools { display:flex; justify-content:space-between; align-items:center; gap:12px; margin: 12px 0 2px; }
-.ask-main { width:100%; min-width:0; }
-.sources-accordion { margin-top: 20px !important; border: 1px solid var(--line) !important; border-radius: 14px !important; background: var(--white) !important; }
-.sources-accordion button, .sources-accordion .label-wrap,
-.exp-acc button, .exp-acc .label-wrap { min-height: 44px !important; }
-.sources-accordion .refs-count { font-size: 2rem; }
-.sources-accordion .label-wrap:not(.open) .icon,
-.exp-acc .label-wrap:not(.open) .icon { transform: rotate(-90deg) !important; }
-.refs-head { display: flex; align-items: center; gap: 8px; }
-.refs-head h2 { font-family: var(--sans); font-size: 1rem; font-weight: 600; color: var(--navy-950); margin: 0; }
-.refs-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--gold-400); box-shadow: 0 0 0 4px rgba(226,179,60,.2); }
-.refs-count { font-family: var(--serif); font-weight: 600; font-size: 4rem; line-height: 1; color: var(--navy-950); margin: 10px 0 4px; font-variant-numeric: tabular-nums; }
-.refs-sub, .refs-empty { color: var(--slate); font-size: .92rem; margin: 0 0 14px; }
-.refs-empty { margin-top: 10px; }
-.ref-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
-.ref { animation: rise .45s calc(var(--i) * 70ms) var(--ease) both; }
-.ref a { display: flex; flex-direction: column; align-items: flex-start; text-align: left; gap: 6px; background: var(--white); border: 1px solid var(--line); border-radius: 14px;
-  padding: 14px; text-decoration: none !important; color: var(--ink) !important; transition: border-color .15s var(--ease), box-shadow .15s var(--ease); }
-.ref a:hover { border-color: var(--navy-600); box-shadow: 0 8px 20px -14px rgba(14,31,59,.5); }
-.ref-pill { background: var(--gold-100); color: var(--gold-800); border-radius: 999px; padding: 2px 10px; font-size: .78rem; font-weight: 700; }
-.ref-title { font-weight: 600; color: var(--navy-950); overflow-wrap: anywhere; line-height: 1.35; }
-.ref-host { color: var(--slate); font-size: .84rem; display: inline-flex; gap: 4px; align-items: center; }
+.topics-list {{
+  gap: 0 !important; min-width: 0 !important; background: transparent !important; padding: 0 !important;
+  border-top: 1px solid var(--line);
+}}
+.topics-list button.topic-row {{
+  width: 100% !important; min-height: 60px !important;
+  display: grid !important; grid-template-columns: 136px minmax(0, 1fr) 24px !important;
+  align-items: center !important; gap: 16px !important;
+  text-align: left !important; white-space: normal !important;
+  background: transparent !important; border: 0 !important;
+  border-bottom: 1px solid var(--line) !important; border-radius: 0 !important;
+  padding: 16px 4px !important; color: var(--ink) !important;
+  font-weight: 500 !important; font-size: .96rem !important; line-height: 1.42 !important;
+}}
+.topics-list button.topic-row::before {{
+  font-size: .84rem; font-weight: 600; color: var(--teal); letter-spacing: -0.01em;
+}}
+.topics-list button.topic-row::after {{
+  content: "→"; justify-self: end; color: var(--muted); font-size: 1rem;
+  transition: transform 150ms var(--ease), color 150ms var(--ease);
+}}
+.topics-list button.topic-row:hover {{ background: var(--bg-soft) !important; }}
+.topics-list button.topic-row:hover::after {{ color: var(--teal); transform: translateX(4px); }}
+.t-kerja::before {{ content: "Ketenagakerjaan"; }}
+.t-tanah::before {{ content: "Pertanahan"; }}
+.t-keluarga::before {{ content: "Keluarga"; }}
+.t-konsumen::before {{ content: "Konsumen"; }}
+.t-pidana::before {{ content: "Pidana"; }}
+.t-utang::before {{ content: "Utang piutang"; }}
 
-.greet { margin: 2vh 0 18px; }
-.greet h1 { font-family: var(--serif); font-weight: 600; font-size: clamp(2.2rem, 4vw, 3.4rem); line-height: 1.05; color: var(--navy-950); margin: 0; }
-.greet p { font-family: var(--serif); font-weight: 300; font-size: clamp(1.5rem, 2.6vw, 2.2rem); line-height: 1.15; color: var(--slate); margin: 4px 0 0; }
-.ask-note { color: var(--slate); font-size: .86rem; margin: 14px 2px 0; }
-div.block.answer-card { margin-top: 22px; background: var(--white); border: 1px solid var(--line) !important; border-left: 4px solid var(--gold-400) !important;
-  border-radius: 16px; padding: 8px 24px 18px !important; animation: rise .4s var(--ease) both; }
-.prose.answer-card { border: 0 !important; padding: 0 !important; background: none !important; max-width: 72ch; }
-.answer-label { display: flex; align-items: center; gap: 8px; font-weight: 700; color: var(--navy-700); margin: 12px 0 0 !important; }
-.answer-label.warn { color: var(--gold-800); }
-.note { position: relative; background: var(--gold-100); border-radius: 12px; padding: 10px 12px 10px 40px; color: #4D3A08; font-size: .92rem; margin-top: 14px; }
-.note a { color: var(--gold-800); font-weight: 600; text-decoration: underline; }
-.note a:hover { color: var(--navy-950); }
-.note::before { content: ""; position: absolute; left: 12px; top: 12px; width: 18px; height: 18px; background: var(--gold-800);
-  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round'%3E%3Ccircle cx='12' cy='12' r='9'/%3E%3Cpath d='M12 11v5M12 8v.01'/%3E%3C/svg%3E") center/contain no-repeat;
-          mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round'%3E%3Ccircle cx='12' cy='12' r='9'/%3E%3Cpath d='M12 11v5M12 8v.01'/%3E%3C/svg%3E") center/contain no-repeat; }
-.hist-dd { min-width: 280px !important; max-width: 360px; background: var(--white) !important; border: 1px solid var(--line) !important; border-radius: 12px !important; padding: 6px 10px !important; }
-.hist-dd label > span:first-child, .hist-dd .label-wrap { font-size: .78rem !important; color: var(--slate) !important; }
-button.delhist { color: var(--slate) !important; }
-button.newchat { min-height: 44px; font-size: .9rem !important; flex: none !important; }
-.exp-acc { margin-top: 26px !important; border-style: dashed !important; border-radius: 14px !important; }
+/* ---------- Beranda 5: Legal Disclaimer & Footer (Crisp White, Square Hairline Notice) ---------- */
+.band-close {{
+  width: 100%; background: var(--bg) !important;
+  border-top: 1px solid var(--line);
+  padding: clamp(48px, 6vw, 72px) clamp(20px, 4vw, 48px) 48px !important;
+  gap: 0 !important;
+}}
+.disclaimer-notice {{
+  background: #FFFFFF; border: 1px solid var(--line-strong); border-radius: 0;
+  padding: 24px 28px; color: var(--ink-2);
+  display: flex; align-items: flex-start; gap: 16px;
+}}
+.disclaimer-notice > div {{ flex: 1 1 auto; min-width: 0; }}
+.disclaimer-icon {{ color: var(--teal); flex: none; margin-top: 2px; }}
+.disclaimer-notice h2 {{
+  font-family: var(--sans); font-size: 1.02rem; font-weight: 700; letter-spacing: -0.015em;
+  color: var(--ink); margin: 0 0 8px;
+}}
+.disclaimer-notice p {{
+  font-size: .93rem; line-height: 1.62; color: var(--ink-2); max-width: none; margin: 0;
+}}
+.disclaimer-notice a, .side-note a, .note a, .site-foot a {{
+  padding: 0 !important; color: var(--ink); font-weight: 600;
+  text-decoration: underline; text-underline-offset: 0.16em;
+}}
+.side-note a, .site-foot a {{ color: var(--teal); }}
 
-/* ---------- cara kerja & tentang ---------- */
-.page-head h1 { font-family: var(--serif); font-weight: 300; font-size: clamp(2rem, 3.6vw, 3rem); color: var(--navy-950); margin: 8px 0 6px; line-height: 1.1; }
-.page-head p { color: var(--slate); max-width: 62ch; margin: 0 0 22px; font-size: 1.05rem; }
-.steps { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 0; counter-reset: s; border-top: 2px solid var(--navy-950); }
-.steps li { padding: 16px 18px 8px 0; position: relative; }
-.steps li + li { padding-left: 18px; border-left: 1px solid var(--line); }
-.steps .n { font-family: var(--serif); font-size: 2.4rem; font-weight: 300; color: var(--gold-400); line-height: 1; }
-.steps h3 { font-family: var(--sans); font-size: 1.02rem; font-weight: 700; color: var(--navy-950); margin: 10px 0 6px; }
-.steps p { color: var(--slate); font-size: .95rem; margin: 0; }
-.callout { background: var(--gold-100); border-radius: 14px; padding: 14px 16px; color: #4D3A08; margin-top: 26px; max-width: 80ch; }
-.facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 0; border-top: 2px solid var(--navy-950); margin-bottom: 18px; }
-.facts > div { padding: 16px 18px 12px 0; }
-.facts > div + div { padding-left: 18px; border-left: 1px solid var(--line); }
-.facts .v { font-family: var(--serif); font-size: 2rem; font-weight: 400; color: var(--navy-950); line-height: 1.1; font-variant-numeric: tabular-nums; }
-.facts .l { color: var(--slate); font-size: .92rem; margin-top: 4px; }
-.prose table { display: table; width: 100%; max-width: 100%; border-collapse: collapse; }
-.prose th, .prose td { border: 1px solid var(--line) !important; padding: 10px 12px !important; }
-.prose th { background: var(--navy-50); color: var(--navy-950); }
-@media (max-width: 640px) { .prose table { display: block; overflow-x: auto; } }
-.status { display: inline-block; padding: 2px 10px; border-radius: 999px; background: var(--gold-100); color: var(--gold-800); font-size: .82rem; font-weight: 700; white-space: nowrap; }
+/* Shared askbar (Square editorial prompt box with inner icon-only send button) */
+.askbar {{
+  width: 100%; max-width: 820px; margin-inline: auto !important;
+  background: #FFFFFF !important;
+  border: 1px solid var(--line-strong) !important;
+  border-radius: 0 !important;
+  padding: 6px 6px 6px 14px !important;
+  gap: 8px !important; align-items: center !important; flex-wrap: nowrap !important;
+  box-shadow: none !important;
+  transition: border-color 140ms var(--ease);
+}}
+.askbar:focus-within {{
+  border-color: var(--teal) !important;
+}}
+.askbar .block, .askbar label, .askbar .wrap, .askbar .form {{
+  background: transparent !important; border: 0 !important; box-shadow: none !important; padding: 0 !important; border-radius: 0 !important;
+}}
+.askbar textarea, .askbar input {{
+  background: transparent !important; border: 0 !important; box-shadow: none !important; border-radius: 0 !important;
+  font-family: var(--sans) !important; font-size: .92rem !important; line-height: 1.45 !important; padding: 6px 0 !important; color: var(--ink) !important;
+}}
+.askbar textarea::placeholder, .askbar input::placeholder {{ color: var(--muted) !important; opacity: 1 !important; }}
+.askbar button.send-icon-btn {{
+  width: 38px !important; min-width: 38px !important; height: 38px !important; min-height: 38px !important;
+  padding: 0 !important; flex: none !important; font-size: 0 !important;
+  background: var(--teal) !important; border: 1px solid var(--teal) !important; border-radius: 0 !important;
+  position: relative;
+}}
+.askbar button.send-icon-btn::after {{
+  content: ""; position: absolute; inset: 0; margin: auto; width: 17px; height: 17px;
+  background: #FFFFFF;
+  -webkit-mask: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.2' stroke-linecap='square' stroke-linejoin='miter'><path d='M12 19V5'/><path d='m6 11 6-6 6 6'/></svg>") center / contain no-repeat;
+  mask: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.2' stroke-linecap='square' stroke-linejoin='miter'><path d='M12 19V5'/><path d='m6 11 6-6 6 6'/></svg>") center / contain no-repeat;
+}}
+.askbar button.send-icon-btn:hover:not(:disabled) {{ background: var(--teal-hover) !important; border-color: var(--teal-hover) !important; }}
 
-/* ---------- beranda: nama + tagline (momen pembuka) ---------- */
-.wordmark { display: flex; align-items: center; gap: clamp(10px, 1.4vw, 18px); margin: 0 0 6px; }
-.wm-word { font-family: var(--serif); font-weight: 600; font-size: clamp(3.6rem, 7.4vw, 6.6rem); line-height: .95; letter-spacing: -0.02em; color: var(--navy-950); display: inline-flex; }
-.wm-word > span { display: inline-block; }
-.wm-seal { width: clamp(52px, 6vw, 76px); height: clamp(52px, 6vw, 76px); border-radius: 50%; background: var(--gold-400); color: var(--navy-950);
-  display: grid; place-items: center; font-family: var(--serif); font-weight: 700; font-size: clamp(1.7rem, 3vw, 2.5rem);
-  box-shadow: 0 0 0 6px var(--gold-100); flex: none; }
-.tagline { font-family: var(--serif); font-weight: 400; font-size: clamp(1.15rem, 1.8vw, 1.5rem); color: var(--gold-800); margin: 4px 0 22px; max-width: 34ch; }
-.hero h1 { font-size: clamp(1.7rem, 2.4vw, 2.3rem) !important; max-width: none !important; margin-bottom: 12px !important; }
-.hero h1 .ln > span { white-space: nowrap; }
-@media (max-width: 640px) { .hero h1 .ln > span { white-space: normal; } }
-@keyframes wm-in { from { opacity: 0; transform: translateY(40%); } to { opacity: 1; transform: none; } }
-@keyframes seal-in { from { opacity: 0; transform: scale(.6); } to { opacity: 1; transform: none; } }
-html:not(.m-entered) .wm-word > span { animation: wm-in 650ms var(--ease-enter) both; }
-html:not(.m-entered) .wm-word > span:nth-child(2) { animation-delay: 70ms; }
-html:not(.m-entered) .wm-word > span:nth-child(3) { animation-delay: 140ms; }
-html:not(.m-entered) .wm-word > span:nth-child(4) { animation-delay: 210ms; }
-html:not(.m-entered) .wm-seal { animation: seal-in 600ms 320ms var(--ease-enter) both; }
-html:not(.m-entered) .tagline { animation: rise 520ms 480ms var(--ease-enter) both; }
-html:not(.m-entered) .hero-grid .ln > span { animation-delay: 560ms !important; }
-html:not(.m-entered) .hero-grid .ln:nth-child(2) > span { animation-delay: 640ms !important; }
-html:not(.m-entered) .hero-grid .enter-1 { animation-delay: 820ms !important; }
-html:not(.m-entered) .hero-grid .enter-2 { animation-delay: 880ms !important; }
-html:not(.m-entered) .hero-grid .enter-3 { animation-delay: 940ms !important; }
+.site-foot {{
+  margin-top: 32px; padding-top: 20px; border-top: 1px solid var(--line);
+  display: flex; align-items: center; justify-content: space-between; gap: 12px 24px; flex-wrap: wrap;
+  font-size: .88rem; color: var(--muted);
+}}
+.site-foot .foot-brand {{ font-weight: 700; color: var(--ink); letter-spacing: -0.015em; }}
+.site-foot .foot-brand span {{ color: var(--teal); margin-right: 4px; }}
+.site-foot .foot-uni {{ color: var(--muted); font-weight: 500; }}
 
-/* gambar hero duduk di panel kuning emas berpola titik halus */
-.hero-visual { background-color: var(--gold-400) !important; border-radius: 28px !important; padding: clamp(20px, 3vw, 40px) !important;
-  background-image: radial-gradient(rgba(14,31,59,.13) 1.2px, transparent 1.4px) !important; background-size: 18px 18px !important; }
-.hero-visual .frame { box-shadow: 0 30px 60px -30px rgba(14,31,59,.55), 0 1px 2px rgba(14,31,59,.1); }
+/* ---------- Tanya Hukum (Full-Bleed Edge-to-Edge Workspace) ---------- */
+@keyframes chatSideIn {{
+  from {{ opacity: 0; }}
+  to {{ opacity: 1; }}
+}}
+@keyframes chatMainIn {{
+  from {{ opacity: 0; }}
+  to {{ opacity: 1; }}
+}}
+.chat-shell {{
+  --input-radius: 0px;
+  background: #FFFFFF !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  gap: 0 !important; align-items: stretch !important; flex-wrap: nowrap !important;
+  min-height: 100dvh;
+}}
+.chat-side {{
+  background: #F4F6F8 !important;
+  border: 0 !important; border-right: 1px solid var(--line-strong) !important;
+  border-radius: 0 !important; padding: 14px 14px !important; gap: 8px !important;
+  flex: 0 0 256px !important; width: 256px; min-height: 100dvh;
+  display: flex !important; flex-direction: column !important;
+  animation: chatSideIn 210ms var(--ease) both;
+}}
+.chat-main {{
+  animation: chatMainIn 210ms var(--ease) both;
+}}
+.chat-shell.side-closed .chat-side {{ display: none !important; }}
+.side-top {{
+  flex-wrap: nowrap !important; align-items: center !important; justify-content: space-between !important;
+  gap: 8px !important; padding-bottom: 10px; border-bottom: 1px solid var(--line);
+  background: transparent !important;
+}}
+.side-top > *:first-child {{ flex: 1 1 auto !important; min-width: 0 !important; }}
+.side-brand {{ padding: 4px 0; }}
+.side-brand .brand-glyph {{ color: var(--teal); font-size: 1.35rem; }}
+.side-brand .brand-name {{ color: var(--ink); font-size: 1.18rem; text-shadow: none; }}
+button.side-icon-btn {{
+  width: 34px !important; min-width: 34px !important; height: 34px !important; min-height: 34px !important;
+  padding: 0 !important; flex: none !important; font-size: 0 !important;
+  background: transparent !important; border: 1px solid var(--line) !important; border-radius: 0 !important;
+  position: relative;
+}}
+button.side-icon-btn:hover {{
+  background: #E6EBEF !important; border-color: var(--line-strong) !important;
+}}
+button.side-icon-btn::after {{
+  content: ""; position: absolute; inset: 0; margin: auto; width: 15px; height: 15px;
+  background: var(--ink);
+  -webkit-mask: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.85' stroke-linecap='square' stroke-linejoin='miter'><rect x='3' y='3' width='18' height='18'/><line x1='9' y1='3' x2='9' y2='21'/></svg>") center / contain no-repeat;
+  mask: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.85' stroke-linecap='square' stroke-linejoin='miter'><rect x='3' y='3' width='18' height='18'/><line x1='9' y1='3' x2='9' y2='21'/></svg>") center / contain no-repeat;
+}}
 
-/* ---------- beranda: topik (kartu yang langsung bertanya) ---------- */
-.topics-sec { background: var(--gold-100) !important; border-radius: 28px !important; padding: clamp(24px, 4vw, 52px) !important; margin-top: 24px !important; gap: 0 !important; }
-.topics-sec h2 { font-family: var(--serif); font-weight: 400; color: var(--navy-950); font-size: clamp(1.8rem, 3vw, 2.6rem); line-height: 1.12; margin: 0 0 10px; }
-.topics-sec h2 .muted { color: var(--gold-800); }
-.topics-sec p.sub { color: #5A4A1E; margin: 0 0 24px; max-width: 60ch; }
-.topics { display: grid !important; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px !important; }
-.topics > * { min-width: 0 !important; }
-.topics button.topic { display: flex !important; flex-direction: column !important; align-items: flex-start !important; justify-content: flex-start !important;
-  text-align: left !important; white-space: normal; background: var(--white) !important;
-  border: 1px solid #EAD9A8 !important; border-radius: 18px !important; padding: 18px 18px 44px 18px !important; min-height: 150px !important; height: 100%;
-  color: var(--navy-950) !important; font-weight: 600 !important; font-size: 1rem !important; line-height: 1.4; position: relative; }
-.topics button.topic::before { display: block; margin-bottom: 10px; font-size: .78rem; font-weight: 700; color: var(--gold-800);
-  background: var(--gold-100); border-radius: 999px; padding: 3px 10px; width: max-content; }
-.topics button.topic::after { content: "Tanyakan"; position: absolute; right: 18px; bottom: 16px; font-size: .82rem; font-weight: 600; color: var(--navy-600); }
-.t-kerja::before { content: "Ketenagakerjaan"; } .t-tanah::before { content: "Pertanahan"; } .t-keluarga::before { content: "Keluarga"; }
-.t-konsumen::before { content: "Konsumen"; } .t-pidana::before { content: "Pidana"; } .t-utang::before { content: "Utang piutang"; }
-@media (hover: hover) and (pointer: fine) {
-  .topics button.topic:hover { transform: translateY(-2px) !important; border-color: var(--gold-400) !important; box-shadow: 0 6px 24px rgba(14,31,59,.10) !important; background: var(--white) !important; }
-}
+/* Integrated borderless header row inside Right Chat Area */
+.chat-topbar {{
+  width: 100%; min-height: 68px; padding: 0 clamp(20px, 4vw, 48px) !important;
+  display: flex !important; align-items: center !important; justify-content: space-between !important;
+  gap: 16px !important; flex-wrap: nowrap !important; background: #FFFFFF !important; border: 0 !important;
+}}
+.chat-topbar-left {{ flex: 0 0 auto !important; width: auto !important; min-width: 0 !important; display: flex !important; align-items: center !important; background: transparent !important; position: relative; z-index: 2; }}
+.chat-topbar-nav {{ gap: 4px !important; flex-wrap: nowrap !important; justify-content: flex-end !important; align-items: stretch !important; flex: 0 0 auto !important; width: auto !important; margin-left: auto !important; }}
+.chat-topbar-nav > * {{ flex: 0 0 auto !important; min-width: 0 !important; }}
+.chat-topbar button.chat-nav-btn {{
+  background: transparent !important; border: 0 !important; border-bottom: 2px solid transparent !important;
+  color: var(--muted) !important; border-radius: 0 !important;
+  font-weight: 500 !important; font-size: .94rem !important; min-height: 68px; padding: 0 14px !important;
+  white-space: nowrap !important; letter-spacing: -0.01em;
+}}
+.chat-topbar button.chat-nav-btn:hover {{ color: var(--ink) !important; }}
+.chat-topbar button.chat-nav-btn.primary {{
+  color: var(--ink) !important; font-weight: 600 !important; border-bottom-color: var(--teal) !important;
+}}
+button.side-reopen-btn {{
+  display: none !important; width: 34px !important; min-width: 34px !important; height: 34px !important; min-height: 34px !important;
+  padding: 0 !important; flex: none !important; font-size: 0 !important; position: relative;
+  background: #F4F6F8 !important; border: 1px solid var(--line-strong) !important; border-radius: 0 !important;
+}}
+button.side-reopen-btn:hover {{ background: #E9EEF2 !important; border-color: var(--ink) !important; }}
+button.side-reopen-btn::after {{
+  content: ""; position: absolute; inset: 0; margin: auto; width: 15px; height: 15px;
+  background: var(--ink);
+  -webkit-mask: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.85' stroke-linecap='square' stroke-linejoin='miter'><rect x='3' y='3' width='18' height='18'/><line x1='9' y1='3' x2='9' y2='21'/></svg>") center / contain no-repeat;
+  mask: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.85' stroke-linecap='square' stroke-linejoin='miter'><rect x='3' y='3' width='18' height='18'/><line x1='9' y1='3' x2='9' y2='21'/></svg>") center / contain no-repeat;
+}}
+.chat-shell.side-closed button.side-reopen-btn {{ display: inline-flex !important; }}
 
-/* ---------- beranda: penutup di pita kuning emas ---------- */
-.close-band { background: var(--gold-400) !important; border-radius: 28px !important; padding: clamp(28px, 4vw, 56px) !important; margin-top: 24px !important; gap: 0 !important; }
-.close-band .close-sec { padding: 0; }
-.close-band .close-sec h2 { color: var(--navy-950); max-width: 26ch; }
-.close-band .close-sec h2 .muted { color: rgba(14,31,59,.62); }
-.close-band .close-sec p.sub { color: #2B2510; }
-.close-band .close-actions { margin-top: 22px !important; }
+.chat-side button.side-new {{
+  background: #FFFFFF !important; color: var(--teal) !important; border: 1px solid var(--line-strong) !important;
+  font-weight: 600 !important; font-size: .8rem !important; min-height: 36px !important; padding: 0 10px !important; border-radius: 0 !important;
+}}
+.chat-side button.side-new:hover {{ background: var(--teal-soft) !important; border-color: var(--teal) !important; }}
+div.block.side-search, .side-search .block, .side-search label, .side-search .wrap, .side-search .form, .side-search .input-container {{
+  background: transparent !important; border: 0 !important; padding: 0 !important; box-shadow: none !important;
+  border-radius: 0 !important; overflow: visible !important;
+}}
+.side-search input, .side-search textarea {{
+  background: #FFFFFF !important; border: 1px solid var(--line-strong) !important; color: var(--ink) !important;
+  border-radius: 0 !important; min-height: 36px !important; padding: 6px 10px !important; font-size: .8rem !important;
+  box-shadow: none !important;
+}}
+.side-search input:focus, .side-search textarea:focus {{ border-color: var(--teal) !important; }}
+.side-search input::placeholder, .side-search textarea::placeholder {{ color: var(--muted) !important; opacity: 1 !important; }}
+.side-label {{ font-size: .72rem; font-weight: 600; color: var(--muted); margin: 4px 2px 0; }}
+.side-hist, .side-hist .wrap, .side-hist fieldset {{ background: transparent !important; border: 0 !important; padding: 0 !important; box-shadow: none !important; border-radius: 0 !important; }}
+.side-hist .wrap {{ display: flex !important; flex-direction: column !important; gap: 2px !important; }}
+.side-hist label {{
+  background: transparent !important; border: 1px solid transparent !important; color: var(--ink-2) !important;
+  border-radius: 0 !important; padding: 6px 8px !important; min-height: 32px; margin: 0 !important;
+  width: 100%; cursor: pointer; line-height: 1.35; font-size: .79rem !important;
+  display: flex !important; align-items: center !important; justify-content: space-between !important; gap: 6px !important;
+}}
+.side-hist label > span {{ flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }}
+.side-hist label:hover {{ background: #E9EEF2 !important; color: var(--ink) !important; }}
+.side-hist label.selected, .side-hist label:has(input:checked) {{
+  background: #FFFFFF !important; border-color: var(--teal) !important; color: var(--teal) !important; font-weight: 600 !important;
+}}
+.side-hist input[type="radio"] {{ position: absolute !important; width: 1px !important; height: 1px !important; margin: -1px !important; padding: 0 !important; border: 0 !important; overflow: hidden !important; clip: rect(0 0 0 0) !important; opacity: 0 !important; }}
+.side-hist label:has(input:focus-visible) {{ outline: 2px solid var(--teal) !important; outline-offset: 2px !important; }}
+button.hist-bin-btn {{
+  flex: none; width: 24px; height: 24px; padding: 0; margin: 0;
+  border: 0; border-radius: 0; background: transparent; color: var(--muted);
+  display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+  opacity: 0; transition: opacity 120ms var(--ease), color 120ms var(--ease), background-color 120ms var(--ease);
+}}
+.side-hist label:hover button.hist-bin-btn,
+.side-hist label:focus-within button.hist-bin-btn {{ opacity: 1; }}
+button.hist-bin-btn:hover {{ color: #B42318; background: rgba(180, 35, 24, 0.08); }}
+.del-target-box, .del-trigger-btn {{
+  position: absolute !important; left: -9999px !important; width: 1px !important; height: 1px !important;
+  overflow: hidden !important; opacity: 0 !important; pointer-events: none !important;
+}}
+.side-empty {{ color: var(--muted); font-size: .77rem; margin: 2px; line-height: 1.42; }}
+.side-scrim {{ display: none; }}
 
-@media (max-width: 1100px) { .topics { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-@media (max-width: 640px) { .topics { grid-template-columns: 1fr; } .topics button.topic { min-height: 0 !important; } }
+.chat-main {{
+  flex: 1 1 0% !important; min-width: 0 !important; position: relative !important;
+  padding: 0 !important; gap: 0 !important; background: #FFFFFF !important;
+  display: flex !important; flex-direction: column !important; min-height: 100dvh;
+}}
+.chat-body-wrap {{
+  flex: 1 1 auto !important; min-height: 0;
+  padding: 12px clamp(20px, 3.5vw, 48px) 28px !important;
+  gap: 10px !important; background: #FFFFFF !important;
+  display: flex !important; flex-direction: column !important;
+}}
+.chat-main.is-empty .chat-body-wrap {{ justify-content: center !important; }}
+.chat-main.is-empty .chat-history,
+.chat-main.is-empty .sources-accordion {{ display: none !important; }}
+.chat-welcome-block {{ display: none; text-align: center; margin: 0 auto 10px; }}
+.chat-main.is-empty .chat-welcome-block {{ display: block; }}
+.chat-welcome-h {{
+  font-family: var(--sans); font-weight: 700;
+  font-size: clamp(1.5rem, 2.3vw, 1.95rem); line-height: 1.15; letter-spacing: -0.028em;
+  color: var(--ink); margin: 0;
+}}
 
-@media (prefers-reduced-motion: reduce) {
-  .gradio-container *, .gradio-container *::before, .gradio-container *::after { animation: none !important; transition: none !important; }
-  .workspace button:hover, .workspace button:active, .ref a:hover { transform: none !important; }
-}
-@media (max-width: 1100px) {
-  .hero-grid { flex-wrap: wrap !important; min-height: auto; padding: 8px 0 24px; }
-  .hero-grid > * { flex: 1 1 100% !important; }
-  .hero h1 { max-width: 18ch; }
-}
-@media (max-width: 640px) {
-  /* ponsel: loop dan denyut diam di gambar jadi; diagram diganti daftar */
-  .frame .pause, .flow-band .pause { display: none; }
-  .frame.live *, .flow-band.live .pulse { animation: none !important; }
-  .frame.live .st-run { opacity: 0; } .frame.live .frefs li { opacity: 1; }
-  .dg { display: none; } .flow-list { display: block; }
-  .chips button.chip, .sidenav button.nav-btn { min-height: 44px !important; }
-  /* satu kolom di ponsel: tombol selebar layar */
-  .askbar button.send, .hero-actions button, .close-actions button { width: 100% !important; }
-  .hero-actions > *, .close-actions > * { flex: 1 1 100% !important; }
-}
-@media (max-width: 1100px) { .steps { grid-template-columns: 1fr; border-top: 0; } .steps li, .steps li + li { padding: 14px 0; border-left: 0; border-top: 1px solid var(--line); } }
-@media (max-width: 960px) {
-  .ask-layout { flex-wrap: wrap !important; }
-  .ask-layout > * { flex: 1 1 100% !important; }
-  .refs-col { position: static; }
-  .band { grid-template-columns: 1fr; }
-  .split { grid-template-columns: 1fr; }
-  .split > div + div { padding-left: 0; border-left: 0; border-top: 1px solid var(--line); }
-}
-@media (max-width: 820px) {
-  .topbar { flex-wrap: wrap !important; padding: 8px 12px !important; row-gap: 4px !important; }
-  .topbar .brand-cell { flex: 1 1 100% !important; }
-  .topnav { flex: 1 1 100% !important; justify-content: flex-start !important; flex-wrap: wrap !important; }
-  .topbar button.nav-btn { padding: 8px 10px !important; font-size: .9rem !important; }
-  .topbar button.nav-btn::after { left: 10px; right: 10px; }
-  .workspace { padding: 20px 16px 32px !important; }
-  .askbar { flex-wrap: wrap !important; padding: 10px !important; }
-  .askbar > * { flex: 1 1 100% !important; }
-  .askbar button.send { width: 100%; }
-  .facts > div + div { padding-left: 0; border-left: 0; }
-  .greet { margin-top: 2vh; }
-  .ask-top { flex-wrap: wrap !important; }
-  /* sidebar chat jadi panel geser di atas konten; tertutup secara bawaan */
-  .chat-side { position: fixed !important; top: 0; left: 0; bottom: 0; max-height: none; width: min(86vw, 320px) !important; z-index: 60;
-    border-radius: 0 18px 18px 0 !important; display: none !important; }
-  .chat-shell.side-open .chat-side { display: flex !important; box-shadow: 0 0 0 100vmax rgba(14,31,59,.35); }
-}
+button.stop-btn {{
+  width: 38px !important; min-width: 38px !important; height: 38px !important; min-height: 38px !important;
+  padding: 0 !important; flex: none !important; font-size: 0 !important; position: relative;
+  background: #F4F6F8 !important; border: 1px solid var(--line-strong) !important; border-radius: 0 !important;
+}}
+button.stop-btn::after {{
+  content: ""; position: absolute; inset: 0; margin: auto; width: 13px; height: 13px;
+  background: var(--ink);
+  -webkit-mask: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='black'><rect x='5' y='5' width='14' height='14'/></svg>") center / contain no-repeat;
+  mask: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='black'><rect x='5' y='5' width='14' height='14'/></svg>") center / contain no-repeat;
+}}
+button.stop-btn:hover {{ border-color: var(--ink) !important; background: #E9EEF2 !important; }}
+
+.chat-history {{
+  flex: 1 1 auto !important; min-height: 260px; overflow-y: auto;
+  border: 0 !important; border-radius: 0 !important;
+  background: #FFFFFF !important; padding: 4px 0 12px !important;
+  max-width: 820px; width: 100%; margin-inline: auto !important;
+}}
+.chat-history .wrapper,
+.chat-history .bubble-wrap,
+.chat-history .placeholder-content {{
+  background: transparent !important; border: 0 !important; box-shadow: none !important;
+}}
+.chat-history .placeholder-content {{ display: none !important; }}
+.chat-history .message {{ font-size: .89rem !important; line-height: 1.54 !important; border-radius: 0 !important; }}
+.chat-history .message.user {{
+  background: var(--teal) !important; color: #FFFFFF !important;
+  border-radius: 0 !important; padding: 10px 14px !important;
+}}
+.chat-history .message.user, .chat-history .message.user * {{ color: #FFFFFF !important; }}
+.chat-history .message.bot {{
+  background: #F4F6F8 !important; color: var(--ink) !important;
+  border: 1px solid var(--line) !important; border-radius: 0 !important; padding: 12px 16px !important;
+}}
+.ask-note {{
+  color: var(--muted); font-size: .78rem; margin: 2px auto 0;
+  max-width: 820px; width: 100%; text-align: center;
+}}
+
+.sources-accordion {{
+  max-width: 820px; width: 100%; margin: 4px auto 0 !important;
+  border: 1px solid var(--line-strong) !important; border-radius: 0 !important; background: #FFFFFF !important;
+}}
+.sources-accordion button, .sources-accordion .label-wrap {{
+  min-height: 44px !important; text-align: left !important; justify-content: space-between !important; gap: 12px !important;
+}}
+.sources-accordion .label-wrap > span:first-child {{ text-align: left !important; padding-right: 12px !important; }}
+.sources-accordion .label-wrap:not(.open) .icon {{ transform: rotate(-90deg) !important; }}
+
+.refs-head {{ display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 6px; }}
+.refs-head h2 {{ font-family: var(--sans); font-size: 1rem; font-weight: 700; color: var(--ink); margin: 0; }}
+.refs-badge {{ font-size: .78rem; font-weight: 600; color: var(--teal); background: var(--teal-soft); padding: 2px 8px; border-radius: 0; }}
+.refs-sub, .refs-empty {{ color: var(--muted); font-size: .88rem; margin: 0 0 10px; }}
+.ref-list {{ list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }}
+.ref a {{
+  display: flex; flex-direction: column; align-items: flex-start; gap: 4px;
+  background: #F4F6F8; border: 1px solid var(--line); border-radius: 0;
+  padding: 12px 14px; text-decoration: none !important; color: var(--ink) !important;
+}}
+.ref a:hover {{ border-color: var(--teal); background: #FFFFFF; }}
+.ref-pill {{ background: var(--teal-soft); color: var(--teal); border-radius: 0; padding: 1px 8px; font-size: .74rem; font-weight: 700; }}
+.ref-title {{ font-weight: 600; color: var(--ink); line-height: 1.35; }}
+.ref-host {{ color: var(--muted); font-size: .8rem; display: inline-flex; gap: 4px; align-items: center; }}
+
+.answer-label {{ display: flex; align-items: center; gap: 8px; font-weight: 700; color: var(--teal); margin: 0 0 4px !important; letter-spacing: -0.01em; }}
+.answer-label .ans-sig {{ font-weight: 700; font-size: 1.05rem; color: var(--teal); }}
+.answer-label.warn {{ color: var(--warn-ink); }}
+.note {{
+  background: #FFFFFF; border: 1px solid var(--line-strong); border-radius: 0;
+  padding: 10px 14px; color: var(--ink-2); font-size: .86rem; margin-top: 12px;
+}}
+.note a {{ color: var(--teal); font-weight: 600; text-decoration: underline; }}
+
+details.chat-sources {{
+  background: #F4F6F8; border: 1px solid var(--line-strong); border-radius: 0;
+  margin-top: 12px;
+}}
+details.chat-sources > summary {{
+  list-style: none; cursor: pointer; user-select: none;
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 9px 14px; font-size: .86rem; font-weight: 600; color: var(--ink);
+}}
+details.chat-sources > summary::-webkit-details-marker {{ display: none; }}
+details.chat-sources > summary:hover {{ background: #EBF0F4; }}
+details.chat-sources .cs-chev {{
+  display: inline-block; font-size: .88rem; color: var(--muted);
+  transition: transform 160ms var(--ease);
+}}
+details.chat-sources[open] .cs-chev {{ transform: rotate(180deg); }}
+details.chat-sources[open] > summary {{ border-bottom: 1px solid var(--line); }}
+ol.chat-sources-list {{
+  list-style: none; margin: 0 !important; padding: 8px 14px 10px !important;
+  display: flex; flex-direction: column; gap: 6px; background: #FFFFFF;
+}}
+ol.chat-sources-list li {{ margin: 0 !important; padding: 0 !important; }}
+ol.chat-sources-list a {{
+  display: block; font-size: .85rem; line-height: 1.45;
+  color: var(--ink) !important; text-decoration: none !important;
+  padding: 4px 0 !important;
+}}
+ol.chat-sources-list a:hover .cs-title {{ color: var(--teal); text-decoration: underline; }}
+ol.chat-sources-list .cs-num {{ color: var(--teal); font-weight: 700; margin-right: 4px; }}
+ol.chat-sources-list .cs-title {{ font-weight: 600; }}
+ol.chat-sources-list .cs-host {{ color: var(--muted); font-size: .78rem; margin-left: 6px; white-space: nowrap; }}
+
+/* ---------- Tentang & Evaluasi (Integrated Hero + Alternating Full-Bleed Bands) ---------- */
+.about-tab-col {{ gap: 0 !important; padding: 0 !important; }}
+.about-html-block,
+.about-html-block .html-container,
+.about-html-block .prose {{ padding: 0 !important; margin: 0 !important; }}
+.about-hero-bleed {{
+  position: relative; width: 100%; overflow: hidden;
+  background: #FFFFFF !important;
+  border-bottom: 1px solid var(--line);
+  min-height: clamp(360px, 44dvh, 430px);
+  display: flex !important; flex-direction: column !important; justify-content: center !important;
+  padding: clamp(128px, 14vh, 156px) clamp(20px, 4vw, 48px) clamp(56px, 7vh, 80px) !important;
+  gap: 0 !important;
+  animation: berandaFadeIn 180ms var(--ease) both;
+}}
+.about-hero-inner {{ position: relative; z-index: 2; }}
+.about-hero-inner h1 {{
+  font-family: var(--sans); font-weight: 700;
+  font-size: clamp(2.15rem, 3.8vw, 3.05rem); line-height: 1.08;
+  letter-spacing: -0.032em; color: var(--ink); margin: 0 0 14px;
+}}
+.about-hero-lead {{
+  color: var(--muted); font-size: clamp(1rem, 1.25vw, 1.1rem); line-height: 1.62;
+  max-width: none; margin: 0;
+}}
+
+.band-sec-head {{ margin-bottom: clamp(28px, 3.5vw, 40px); }}
+.band-sec-head h2 {{
+  font-family: var(--sans); font-weight: 700;
+  font-size: clamp(1.65rem, 2.6vw, 2.15rem); line-height: 1.14;
+  letter-spacing: -0.028em; color: var(--ink); margin: 0 0 10px;
+}}
+.band-sec-sub {{
+  font-size: 1rem; line-height: 1.6; color: var(--muted);
+  max-width: none; margin: 0;
+}}
+.band-sec-sub code {{
+  font-family: var(--mono); font-size: .88rem; background: #FFFFFF;
+  padding: 1px 6px; border: 1px solid var(--line); color: var(--ink);
+}}
+
+.dataset-cols {{
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 28px;
+}}
+.dataset-col {{
+  border-top: 1px solid var(--line-strong); padding-top: 18px;
+}}
+.dataset-col h3 {{
+  font-family: var(--sans); font-size: 1.02rem; font-weight: 700;
+  letter-spacing: -0.015em; color: var(--ink); margin: 0 0 10px;
+}}
+.dataset-col p {{
+  font-size: .92rem; line-height: 1.65; color: var(--ink-2); margin: 0;
+}}
+.dataset-col code {{
+  font-family: var(--mono); font-size: .82rem; background: #FFFFFF;
+  padding: 1px 5px; border: 1px solid var(--line); color: var(--ink);
+}}
+
+.alt-rows {{
+  border-top: 1px solid var(--line-strong);
+}}
+.alt-row {{
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: clamp(24px, 4vw, 56px); align-items: start;
+  padding: clamp(22px, 3vw, 32px) 0;
+  border-bottom: 1px solid var(--line);
+}}
+.alt-row-title {{
+  font-family: var(--sans); font-size: 1.08rem; font-weight: 700;
+  letter-spacing: -0.018em; color: var(--ink); margin: 0; line-height: 1.35;
+}}
+.alt-row-num {{
+  display: inline-block; font-family: var(--mono); font-size: .84rem;
+  font-weight: 700; color: var(--teal); margin-right: 6px; font-variant-numeric: tabular-nums;
+}}
+.alt-row-desc {{
+  font-size: .94rem; line-height: 1.66; color: var(--ink-2); margin: 0;
+}}
+.alt-row-desc code {{
+  font-family: var(--mono); font-size: .83rem; background: #F1F5F8;
+  padding: 1px 6px; border: 1px solid var(--line); color: var(--ink);
+}}
+
+.eval-alt-list {{ display: flex; flex-direction: column; gap: clamp(32px, 4vw, 48px); }}
+.eval-alt-row {{
+  display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+  gap: clamp(24px, 4vw, 48px); align-items: start;
+  border-top: 1px solid var(--line-strong); padding-top: 24px;
+}}
+.eval-alt-row.is-flipped {{
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr);
+}}
+.eval-alt-copy h3 {{
+  font-family: var(--sans); font-size: 1.06rem; font-weight: 700;
+  letter-spacing: -0.015em; color: var(--ink); margin: 0 0 10px;
+}}
+.eval-alt-copy p {{
+  font-size: .92rem; line-height: 1.65; color: var(--ink-2); margin: 0;
+}}
+.eval-alt-copy code {{
+  font-family: var(--mono); font-size: .82rem; background: #FFFFFF;
+  padding: 1px 5px; border: 1px solid var(--line); color: var(--ink);
+}}
+.status-tag {{
+  display: inline-block; padding: 2px 8px; border: 1px solid var(--teal-border);
+  background: var(--teal-soft); color: var(--teal); font-size: .78rem; font-weight: 600;
+  white-space: nowrap; border-radius: 0;
+}}
+
+/* ---------- Tim Penyusun (Borderless 2x2 Grid, 3:4 Portrait Frames) ---------- */
+.team-grid-2x2 {{
+  list-style: none; margin: 0; padding: 0;
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: clamp(24px, 3.5vw, 40px) clamp(28px, 4vw, 56px);
+}}
+.team-member {{
+  display: flex; align-items: center; gap: 20px;
+  padding: 6px 0; border: 0; background: transparent;
+}}
+.team-photo-frame {{
+  width: 84px; aspect-ratio: 3 / 4; flex: none;
+  border-radius: 0; border: 1px solid var(--line-strong);
+  background: #F4F6F8; color: var(--teal);
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px;
+  position: relative; overflow: hidden;
+}}
+.team-photo-frame svg {{ width: 28px; height: 28px; color: var(--muted); opacity: 0.55; }}
+.team-photo-frame img {{ width: 100%; height: 100%; object-fit: cover; object-position: center 20%; display: block; }}
+.team-photo-init {{
+  font-family: var(--sans); font-size: .82rem; font-weight: 700;
+  letter-spacing: 0.06em; color: var(--teal);
+}}
+.team-cohort {{
+  display: block; font-size: .78rem; font-weight: 600;
+  letter-spacing: 0.02em; color: var(--teal); margin-bottom: 4px;
+}}
+.team-name {{ display: block; font-size: 1.04rem; font-weight: 700; color: var(--ink); line-height: 1.3; letter-spacing: -0.015em; }}
+.team-role {{ display: block; font-size: .88rem; color: var(--muted); margin-top: 4px; }}
+
+/* ---------- Evaluasi & Detail Tables (Sharp Hairline Tables) ---------- */
+.table-scroll {{
+  width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch;
+  background: #FFFFFF; border: 1px solid var(--line-strong); border-radius: 0;
+  margin: 0;
+}}
+.table-scroll table,
+.prose .table-scroll table {{
+  display: table !important; width: 100% !important; min-width: 480px; border-collapse: collapse;
+  border: 0 !important; border-radius: 0 !important; margin: 0 !important;
+}}
+.table-scroll th, .table-scroll td,
+.prose .table-scroll th, .prose .table-scroll td {{
+  border: 0 !important; border-bottom: 1px solid var(--line) !important;
+  padding: 10px 14px !important; text-align: left; font-size: .87rem;
+  font-variant-numeric: tabular-nums;
+}}
+.table-scroll tr:last-child td {{ border-bottom: 0 !important; }}
+.table-scroll th, .prose .table-scroll th {{
+  background: #F4F6F8 !important; color: var(--ink) !important;
+  font-weight: 700; font-size: .82rem; white-space: nowrap !important;
+  border-bottom: 1px solid var(--line-strong) !important;
+}}
+.table-scroll td.num, .prose .table-scroll td.num {{
+  white-space: nowrap !important;
+}}
+.table-scroll td.status-cell, .prose .table-scroll td.status-cell {{
+  white-space: normal !important;
+  line-height: 1.5;
+}}
+
+/* ---------- Responsive ---------- */
+@media (max-width: 1024px) {{
+  .dataset-cols {{ grid-template-columns: minmax(0, 1fr); gap: 22px; }}
+  .eval-alt-row, .eval-alt-row.is-flipped {{ grid-template-columns: minmax(0, 1fr); gap: 18px; }}
+  .asym-grid, .topics-split {{ grid-template-columns: minmax(0, 1fr); gap: 24px !important; }}
+  .topics-left h2 {{ max-width: none; }}
+}}
+@media (max-width: 820px) {{
+  .about-hero-bleed {{ min-height: 0; padding: 112px 18px 52px !important; }}
+  .alt-row {{ grid-template-columns: minmax(0, 1fr); gap: 10px; }}
+  .team-grid-2x2 {{ grid-template-columns: minmax(0, 1fr); gap: 20px; }}
+}}
+@media (max-width: 820px) {{
+  .topbar {{ flex-wrap: wrap !important; gap: 0 12px !important; padding: 10px 18px 0 !important; min-height: 0 !important; }}
+  .topbar .brand-cell {{ flex: 1 1 100% !important; }}
+  .topnav {{ flex: 1 1 100% !important; justify-content: flex-start !important; gap: 4px !important; overflow-x: auto; }}
+  .topbar button.nav-btn {{ padding: 10px 10px !important; font-size: .88rem !important; min-height: 44px !important; }}
+  .hero-bleed {{ padding: 124px 18px 56px !important; }}
+  .hero-inner {{ flex-direction: column !important; gap: 18px !important; }}
+  .hero-glyph {{ font-size: 76px; }}
+  .band-white, .band-slate, .band-teal, .band-topics {{ padding: 44px 18px !important; }}
+  .about-head {{ padding: 36px 18px 28px !important; }}
+  .band-close {{ padding: 40px 18px 36px !important; }}
+  .tab-inner {{ padding: 20px 18px 40px !important; }}
+  .metric-strip {{ grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }}
+  .method-cols {{ grid-template-columns: 1fr; gap: 16px; }}
+  .disclaimer-notice {{ flex-direction: column; gap: 10px; padding: 18px 20px; }}
+  .facts, .team-grid, .site-foot {{ grid-template-columns: 1fr; }}
+  .chat-topbar {{ padding: 10px 16px !important; flex-wrap: wrap !important; gap: 6px !important; }}
+  .chat-topbar-nav {{ overflow-x: auto; }}
+  .chat-topbar button.chat-nav-btn {{ padding: 0 8px !important; font-size: .84rem !important; }}
+  .chat-side {{
+    position: fixed !important; top: 0; left: 0; bottom: 0; max-height: none;
+    width: min(84vw, 290px) !important; z-index: 60; border-radius: 0 !important; display: none !important;
+    border-right: 1px solid var(--line-strong) !important;
+  }}
+  .chat-shell.side-open .chat-side {{ display: flex !important; }}
+  button.side-reopen-btn {{ display: inline-flex !important; }}
+  .chat-shell.side-open .side-scrim {{
+    display: block; position: fixed; inset: 0; z-index: 55;
+    background: rgba(19, 28, 38, 0.45);
+  }}
+  .chat-history {{ min-height: 240px !important; }}
+}}
+@media (max-width: 640px) {{
+  .steps {{ grid-template-columns: 1fr; }}
+  .metric-strip {{ grid-template-columns: 1fr; gap: 16px; }}
+  .topics-list button.topic-row {{
+    grid-template-columns: minmax(0, 1fr) 20px !important;
+    gap: 4px 12px !important;
+  }}
+  .topics-list button.topic-row::before {{ grid-column: 1 / -1; }}
+  .hero-ctas {{ width: 100%; }}
+  .hero-ctas button.hero-cta-primary, a.hero-cta-secondary {{ width: 100%; }}
+}}
+@media (prefers-reduced-motion: reduce) {{
+  html {{ scroll-behavior: auto; }}
+  .hero-bg-photo {{ animation: none !important; opacity: 0.50 !important; }}
+  .gradio-container *, .gradio-container *::before, .gradio-container *::after {{ animation: none !important; transition: none !important; }}
+}}
 """
 
-# Paksa tema terang agar palet konsisten (palet ini dirancang untuk latar putih).
 FORCE_LIGHT_JS = """
 () => {
   const u = new URL(window.location);
   if (u.searchParams.get('__theme') !== 'light') { u.searchParams.set('__theme', 'light'); window.location.replace(u.href); return; }
-  const root = document.documentElement;
-  root.lang = 'id';
-  // entrance hero hanya sekali per kunjungan
-  setTimeout(() => root.classList.add('m-entered'), 1900);
-  // loop visual (app-frame, diagram) hanya jalan bila layar >= 640px dan pengguna tidak memilih kurangi gerakan
-  const calm = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  const wire = () => document.querySelectorAll('[data-loop]').forEach(el => {
-    if (el.dataset.wired) return; el.dataset.wired = '1';
-    if (!calm && window.innerWidth >= 640) el.classList.add('live');
-  });
-  wire(); new MutationObserver(wire).observe(document.body, { childList: true, subtree: true });
-  // tombol jeda (loop > 5 detik wajib bisa dihentikan)
+  document.documentElement.lang = 'id';
+
+  const syncA11y = () => {
+    const tb = document.querySelector('.topbar-wrap');
+    if (tb && !tb.getAttribute('role')) tb.setAttribute('role', 'banner');
+    const nav = document.querySelector('.topbar .topnav');
+    if (nav && !nav.getAttribute('role')) {
+      nav.setAttribute('role', 'navigation');
+      nav.setAttribute('aria-label', 'Navigasi utama');
+    }
+    const shellRoot = document.querySelector('.shell');
+    const allNav = document.querySelectorAll('.topbar button.nav-btn');
+    if (shellRoot && allNav.length >= 2) {
+      const nextHome = allNav[0].classList.contains('primary');
+      const nextTanya = allNav[1].classList.contains('primary');
+      const prevTanya = shellRoot.classList.contains('is-tanya');
+      shellRoot.classList.toggle('is-home', nextHome);
+      shellRoot.classList.toggle('is-tanya', nextTanya);
+      const flip = window.__navFlip;
+      if (flip && flip.wasTanya !== nextTanya) {
+        let tries = 0;
+        const runFlip = () => {
+          const toNav = document.querySelector(nextTanya ? '.chat-topbar-nav' : '.topbar .topnav');
+          const toBtn = document.querySelector(nextTanya ? '.chat-topbar-nav button.chat-nav-btn' : '.topbar button.nav-btn');
+          const r = toBtn ? toBtn.getBoundingClientRect() : null;
+          if (!r || r.width === 0) {
+            if (++tries < 25) requestAnimationFrame(runFlip);
+            return;
+          }
+          window.__navFlip = null;
+          if (toNav && flip.navRect) {
+            const dx = flip.navRect.left - r.left;
+            const dy = flip.navRect.top - r.top;
+            if (Math.abs(dx) > 1 || Math.abs(dy) > 1) {
+              toNav.animate(
+                [{ transform: `translate(${dx}px, ${dy}px)` }, { transform: 'translate(0, 0)' }],
+                { duration: 360, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
+              );
+            }
+          }
+          const toBrand = document.querySelector(nextTanya ? '.side-brand' : '.topbar .brand');
+          if (toBrand && flip.brandRect) {
+            const br = toBrand.getBoundingClientRect();
+            if (br.width > 0) {
+              const bdx = flip.brandRect.left - br.left;
+              const bdy = flip.brandRect.top - br.top;
+              if (Math.abs(bdx) > 1 || Math.abs(bdy) > 1) {
+                toBrand.animate(
+                  [{ transform: `translate(${bdx}px, ${bdy}px)` }, { transform: 'translate(0, 0)' }],
+                  { duration: 360, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
+                );
+              }
+            }
+          }
+        };
+        requestAnimationFrame(runFlip);
+      }
+    }
+    document.querySelectorAll('.topbar button.nav-btn').forEach(b => {
+      if (b.classList.contains('primary')) b.setAttribute('aria-current', 'page');
+      else b.removeAttribute('aria-current');
+    });
+    document.querySelectorAll('.sources-accordion .label-wrap, .exp-acc .label-wrap').forEach(btn => {
+      btn.setAttribute('aria-expanded', btn.classList.contains('open') ? 'true' : 'false');
+    });
+    const chat = document.querySelector('.chat-history');
+    if (chat && !chat.getAttribute('aria-live')) chat.setAttribute('aria-live', 'polite');
+    const chatMain = document.querySelector('.chat-main');
+    if (chatMain && chat) {
+      const hasMsg = chat.querySelectorAll('.message').length > 0;
+      chatMain.classList.toggle('is-empty', !hasMsg);
+    }
+    const hideBtn = document.querySelector('button.side-icon-btn');
+    if (hideBtn && !hideBtn.getAttribute('aria-label')) hideBtn.setAttribute('aria-label', 'Sembunyikan panel riwayat');
+    const reopenBtn = document.querySelector('button.side-reopen-btn');
+    if (reopenBtn && !reopenBtn.getAttribute('aria-label')) reopenBtn.setAttribute('aria-label', 'Tampilkan panel riwayat');
+    const sendBtn = document.querySelector('button.send-icon-btn');
+    if (sendBtn && !sendBtn.getAttribute('aria-label')) sendBtn.setAttribute('aria-label', 'Kirim pertanyaan');
+    const stopBtn = document.querySelector('button.stop-btn');
+    if (stopBtn && !stopBtn.getAttribute('aria-label')) stopBtn.setAttribute('aria-label', 'Hentikan jawaban');
+    document.querySelectorAll('.side-hist label').forEach(lbl => {
+      if (lbl.querySelector('.hist-bin-btn')) return;
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'hist-bin-btn';
+      b.setAttribute('aria-label', 'Hapus percakapan');
+      b.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14H5V6"/><path d="M9 6V4h6v2"/></svg>';
+      lbl.appendChild(b);
+    });
+    const shell = document.querySelector('.chat-shell');
+    if (shell && !shell.querySelector(':scope > .side-scrim')) {
+      const scrim = document.createElement('div');
+      scrim.className = 'side-scrim';
+      scrim.setAttribute('aria-hidden', 'true');
+      shell.appendChild(scrim);
+    }
+    if (shell) {
+      const open = window.innerWidth <= 820 ? shell.classList.contains('side-open') : !shell.classList.contains('side-closed');
+      if (hideBtn) hideBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+      if (reopenBtn) reopenBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    }
+  };
+  const syncScrollHeader = () => {
+    const tb = document.querySelector('.topbar-wrap');
+    const shell = document.querySelector('.shell');
+    const hero = document.querySelector(shell && shell.classList.contains('is-home') ? '.hero-bleed' : '.about-hero-bleed');
+    if (!tb) return;
+    const threshold = hero ? Math.max(120, hero.offsetHeight - 88) : 220;
+    tb.classList.toggle('is-scrolled', window.scrollY > threshold);
+  };
+  syncA11y();
+  syncScrollHeader();
+  window.addEventListener('scroll', syncScrollHeader, { passive: true });
+  window.addEventListener('resize', syncScrollHeader, { passive: true });
+  new MutationObserver(() => { syncA11y(); syncScrollHeader(); }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] });
+
+  // Tangkap posisi header sebelum perpindahan tab untuk transisi FLIP
   document.addEventListener('click', e => {
-    const b = e.target.closest('.pause'); if (!b) return;
-    const box = b.closest('[data-loop]'); const p = box.classList.toggle('paused');
-    b.setAttribute('aria-pressed', p ? 'true' : 'false'); b.setAttribute('aria-label', p ? 'Putar animasi' : 'Jeda animasi');
+    if (!e.target.closest('.topbar button.nav-btn, .chat-topbar-nav button.chat-nav-btn, button.hero-cta-primary, button.open-chat-link, button.topic-row, .brand')) return;
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    const shell = document.querySelector('.shell');
+    if (!shell) return;
+    const wasTanya = shell.classList.contains('is-tanya');
+    const navEl = document.querySelector(wasTanya ? '.chat-topbar-nav button.chat-nav-btn' : '.topbar button.nav-btn');
+    const brandEl = document.querySelector(wasTanya ? '.side-brand' : '.topbar .brand');
+    const navRect = navEl ? navEl.getBoundingClientRect() : null;
+    const brandRect = brandEl ? brandEl.getBoundingClientRect() : null;
+    window.__navFlip = {
+      wasTanya,
+      navRect: navRect && navRect.width > 0 ? { left: navRect.left, top: navRect.top } : null,
+      brandRect: brandRect && brandRect.width > 0 ? { left: brandRect.left, top: brandRect.top } : null,
+    };
+  }, true);
+
+  // Hapus satu riwayat via ikon tempat sampah saat hover (hentikan propagasi agar tidak membuka chat)
+  document.addEventListener('click', e => {
+    const bin = e.target.closest('button.hist-bin-btn');
+    if (!bin) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const lbl = bin.closest('label');
+    const inp = lbl && lbl.querySelector('input[type="radio"]');
+    const cid = inp ? inp.value : '';
+    const box = document.querySelector('.del-target-box input, .del-target-box textarea');
+    const trig = document.querySelector('button.del-trigger-btn');
+    if (cid && box && trig) {
+      const proto = box.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
+      setter.call(box, cid);
+      box.dispatchEvent(new Event('input', { bubbles: true }));
+      requestAnimationFrame(() => trig.click());
+    }
+  }, true);
+
+  // Klik brand kembali ke Beranda & toggle sidebar langsung
+  document.addEventListener('click', e => {
+    if (e.target.closest('button.side-icon-btn, button.side-reopen-btn')) {
+      const s = document.querySelector('.chat-shell');
+      if (s) {
+        if (window.innerWidth <= 820) {
+          const opened = s.classList.toggle('side-open');
+          const target = opened ? s.querySelector('.chat-side button, .chat-side input') : document.querySelector('button.side-reopen-btn');
+          if (target) target.focus();
+        } else {
+          const closed = s.classList.toggle('side-closed');
+          const target = closed ? document.querySelector('button.side-reopen-btn') : document.querySelector('button.side-icon-btn');
+          if (target) target.focus();
+        }
+      }
+      return;
+    }
+    if (e.target.closest('.brand')) {
+      const home = document.querySelector('.topbar button.nav-btn');
+      if (home) home.click();
+    }
+    if (e.target.closest('.side-scrim')) {
+      const s = document.querySelector('.chat-shell');
+      if (s) s.classList.remove('side-open');
+      const t = document.querySelector('button.side-reopen-btn');
+      if (t) t.focus();
+    }
   });
-  // Esc menutup panel riwayat di ponsel
+
+  // Esc menutup drawer riwayat & '/' memfokuskan kotak tanya
   document.addEventListener('keydown', e => {
-    if (e.key !== 'Escape') return;
-    const s = document.querySelector('.chat-shell');
-    if (s) s.classList.remove('side-open');
+    if (e.key === 'Escape') {
+      const s = document.querySelector('.chat-shell');
+      if (s && s.classList.contains('side-open')) {
+        s.classList.remove('side-open');
+        const t = document.querySelector('button.side-reopen-btn');
+        if (t) t.focus();
+      }
+    }
+    if (e.key === '/' && !/INPUT|TEXTAREA|SELECT/.test((document.activeElement || {}).tagName || '')) {
+      const box = document.querySelector('.chat-main .askbar textarea');
+      if (box) { e.preventDefault(); box.focus(); }
+    }
   });
 }
 """
 
-# Nama dan tagline (usulan; ubah di sini bila kelompok memilih nama lain)
 BRAND_NAME = "Asas"
 TAGLINE = "Tanya hukum sehari-hari, langsung dengan sumbernya."
 
 BRAND_HTML = f"""
-<div class="brand"><div class="brand-mark" aria-hidden="true">§</div>
-<div><p class="brand-name">{BRAND_NAME}</p><p class="brand-sub">Chatbot informasi hukum</p></div></div>
-"""
-
-SIDE_HEAD_HTML = f"""
-<div class="side-head"><div class="brand"><div class="brand-mark" aria-hidden="true">§</div>
-<div><p class="brand-name">{BRAND_NAME}</p><p class="brand-sub">Riwayat percakapan</p></div></div></div>
-"""
-
-SIDE_NOTE = f"""<div class="side-note"><strong>Panduan awal, bukan nasihat hukum.</strong> Jawaban disusun dari artikel
-Klinik Hukumonline untuk membantu Anda memahami persoalan. Untuk keputusan penting, konsultasikan dengan advokat
-atau {HELP_LINKS}.</div>"""
-
-PAUSE_BTN = ('<button class="pause" type="button" aria-pressed="false" aria-label="Jeda animasi">'
-             '<svg class="i-pause" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4h3v16H7zM14 4h3v16h-3z" fill="currentColor"/></svg>'
-             '<svg class="i-play" width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4l13 8-13 8z" fill="currentColor"/></svg></button>')
-
-# Layar 1: teks hero (judul menyebut kategori + pengguna; satu fakta keras di sub-judul)
-HERO_HTML = f"""
-<section class="hero" aria-labelledby="hero-h">
-  <div class="wordmark" role="img" aria-label="{BRAND_NAME}"><span class="wm-word" aria-hidden="true"><span>A</span><span>s</span><span>a</span><span>s</span></span><span class="wm-seal" aria-hidden="true">§</span></div>
-  <p class="tagline">{TAGLINE}</p>
-  <h1 id="hero-h"><span class="ln"><span>Chatbot informasi hukum</span></span><span class="ln"><span>untuk pertanyaan sehari-hari</span></span></h1>
-  <p class="lead enter enter-1">Tulis masalah Anda dengan bahasa biasa. Chatbot mencari di <b>7.172 artikel</b> tanya-jawab
-  Klinik Hukumonline, merangkum tiga yang paling cocok, dan menautkan sumbernya.</p>
-</section>
-"""
-
-# Gambar hero: tampilan asli halaman Tanya (judul rujukan = hasil retrieval nyata untuk pertanyaan ini)
-HERO_FRAME = f"""
-<div class="frame" data-loop role="img" aria-label="Contoh halaman Tanya hukum: pertanyaan soal gaji lembur dan tiga artikel rujukan yang ditemukan">
-  <div class="frame-bar"><span class="mode-pill">Tanya hukum</span><span class="who">Contoh pencarian</span></div>
-  <div class="frame-body">
-    <p class="fq">Gaji lembur tidak dibayar, saya harus lapor ke mana?</p>
-    <div class="fstack">
-      <p class="fstatus st-run"><span class="spin"></span>Mencari di 7.172 artikel</p>
-      <p class="fstatus st-done"><svg class="ok" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l4.5 4.5L19 7"/></svg>3 artikel rujukan ditemukan</p>
-    </div>
-    <ol class="frefs">
-      <li><span class="p">Rujukan 1</span>Langkah Hukum Jika Gaji Tak Dibayar Pengusaha</li>
-      <li><span class="p">Rujukan 2</span>Gaji Tidak Tepat Waktu</li>
-      <li><span class="p">Rujukan 3</span>Karyawan Lupa Isi Form Lembur, Wajibkah Upah Lembur Dibayarkan?</li>
-    </ol>
-    <div class="fans">
-      <p class="fans-l">Jawaban siap</p>
-      <p class="fans-t">Ringkasan tiga artikel di atas, dengan tautan ke setiap sumbernya.</p>
-    </div>
-  </div>
-  {PAUSE_BTN}
+<div class="brand" aria-label="{BRAND_NAME} — kembali ke Beranda">
+  <span class="brand-glyph" aria-hidden="true">§</span>
+  <span class="brand-name">{BRAND_NAME}</span>
 </div>
 """
 
+SIDE_BRAND_HTML = f"""
+<div class="brand side-brand" aria-label="{BRAND_NAME} — kembali ke Beranda">
+  <span class="brand-glyph" aria-hidden="true">§</span>
+  <span class="brand-name">{BRAND_NAME}</span>
+</div>
+"""
 
-def _node(x, y, w, title, meta, cls=""):
-    return (f'<g class="node {cls}"><rect x="{x}" y="{y}" width="{w}" height="64" rx="14"/>'
-            f'<text class="t" x="{x + 16}" y="{y + 27}">{title}</text><text class="m" x="{x + 16}" y="{y + 47}">{meta}</text></g>')
+SIDE_HEAD_HTML = """<p class="side-title">Riwayat percakapan</p>"""
 
+SIDE_NOTE = f"""<div class="side-note"><strong>Panduan awal, bukan nasihat hukum.</strong> Jawaban disusun dari artikel
+Klinik Hukumonline. Untuk keputusan penting, konsultasikan dengan advokat atau {HELP_LINKS}.</div>"""
 
-def _edge(d, delay):
-    return f'<path class="edge" d="{d}"/><path class="pulse" pathLength="100" style="--d:{delay}" d="{d}"/>'
+HERO_GLYPH_HTML = """<span class="hero-glyph" aria-hidden="true">§</span>"""
 
+HERO_STACK_HTML = """
+<div class="hero-copy-block">
+  <h1>Hukum sehari&#8209;hari, dijelaskan dengan sumbernya.</h1>
+  <p class="hero-sub">Ringkasan jawaban hukum Indonesia yang ringkas, mudah dipahami, dan selalu ditautkan ke sumber aslinya.</p>
+</div>
+"""
 
-# Layar 2: diagram alur RAG (satu input, inti, dua jalur paralel), denyut emas satu siklus 3,2 dtk
-_DG_NODES = [
-    _node(0, 168, 150, "Pertanyaan", "bahasa sehari-hari"),
-    _node(196, 168, 170, "Penulis ulang", "3–8 kata kunci"),
-    _node(414, 70, 176, "Makna (e5)", "30 kandidat"),
-    _node(414, 266, 176, "Kata kunci (BM25)", "30 kandidat"),
-    _node(640, 168, 170, "Gabung peringkat", "RRF, 3 teratas", "core"),
-    _node(858, 168, 150, "Model bahasa", "via OpenRouter"),
-    _node(1050, 168, 150, "Jawaban", "+ 3 tautan sumber", "end"),
-]
-_DG_EDGES = [
-    _edge("M150 200 H196", 0), _edge("M366 200 C390 200 390 102 414 102", .3), _edge("M366 200 C390 200 390 298 414 298", .3),
-    _edge("M590 102 C615 102 615 200 640 200", .6), _edge("M590 298 C615 298 615 200 640 200", .6),
-    _edge("M810 200 H858", .9), _edge("M1008 200 H1050", 1.2),
-]
-DIAGRAM_SVG = (
-    '<svg class="dg" viewBox="0 0 1200 400" role="img" aria-label="Alur jawaban: pertanyaan ditulis ulang, dicari lewat makna dan kata kunci, '
-    'peringkat digabung, tiga artikel teratas diberikan ke model bahasa, lalu jawaban tampil dengan tautan sumber">'
-    '<defs><linearGradient id="comet" x1="0" x2="1"><stop offset="0" stop-color="#E2B33C" stop-opacity="0"/>'
-    '<stop offset="1" stop-color="#F6D77E"/></linearGradient></defs>'
-    + "".join(_DG_EDGES) + "".join(_DG_NODES) + "</svg>"
-)
+HERO_SECONDARY_CTA_HTML = """<a href="#apa-itu-asas" class="hero-cta-secondary">Kenali Asas</a>"""
 
-HOME_BELOW = f"""
-<section class="flow-band" data-loop aria-labelledby="flow-h">
-  <h2 id="flow-h">Setiap jawaban membawa artikel rujukan. <span class="muted">Buka sumbernya, nilai sendiri.</span></h2>
-  <p class="sub">Pertanyaan Anda dicari lewat makna dan kata kunci. Tiga artikel teratas menjadi bahan utama jawaban;
-  model diarahkan menjawab hanya dari artikel itu, dan kepatuhan model sedang diuji.</p>
-  {DIAGRAM_SVG}
-  <ol class="flow-list">
-    <li><div>Pertanyaan<span>ditulis dengan bahasa sehari-hari</span></div></li>
-    <li><div>Penulis ulang<span>diubah jadi 3–8 kata kunci hukum</span></div></li>
-    <li><div>Makna (e5) dan kata kunci (BM25)<span>masing-masing 30 kandidat</span></div></li>
-    <li><div>Gabung peringkat<span>RRF, ambil 3 teratas</span></div></li>
-    <li><div>Model bahasa<span>menyusun jawaban dari 3 artikel itu</span></div></li>
-    <li><div>Jawaban<span>tampil dengan 3 tautan sumber</span></div></li>
-  </ol>
-  {PAUSE_BTN}
+APA_ITU_ASAS_HTML = """
+<section id="apa-itu-asas" class="band-white" aria-labelledby="apa-itu-h">
+  <div class="band-inner">
+    <div class="asym-grid">
+      <div class="asym-left">
+        <h2 id="apa-itu-h">Apa itu Asas?</h2>
+      </div>
+      <div class="asym-right">
+        <p class="about-lead">Asas adalah asisten informasi hukum Indonesia berbasis <em>Retrieval-Augmented Generation</em> (RAG) yang menelusuri 7.172 artikel tanya-jawab Klinik Hukumonline untuk menjawab persoalan hukum sehari-hari dengan bahasa biasa.</p>
+        <p class="about-sub">Alih-alih mengarang dari ingatan model, setiap jawaban dirangkum langsung dari tiga artikel yang paling relevan dan disertai tautan ke sumber aslinya agar Anda dapat memeriksa dasar hukumnya secara mandiri.</p>
+        <div class="metric-strip" aria-label="Ringkasan korpus">
+          <div><span class="metric-v">7.172</span><span class="metric-l">Artikel tanya-jawab</span></div>
+          <div><span class="metric-v">3 rujukan</span><span class="metric-l">Sumber per jawaban</span></div>
+          <div><span class="metric-v">Agu 2024</span><span class="metric-l">Pembaruan data</span></div>
+        </div>
+      </div>
+    </div>
+  </div>
 </section>
 """
 
-# Layar 3: topik yang sering ditanyakan (kartu = tombol yang langsung bertanya)
+DATASET_METODOLOGI_HTML = """
+<section id="sumber-metodologi" class="band-slate" aria-labelledby="sumber-metodologi-h">
+  <div class="band-inner">
+    <div class="asym-grid">
+      <div class="asym-left">
+        <h2 id="sumber-metodologi-h">Sumber Dataset &amp; Metodologi</h2>
+        <p class="method-left-intro">Asas memadukan korpus tanya-jawab hukum Indonesia yang terkurasi dengan pencarian hibrida agar setiap jawaban dapat diverifikasi langsung ke sumber aslinya.</p>
+        <p class="eval-inline">Evaluasi retrieval: <span>Hit@3 90,0% · MRR 0,815</span></p>
+      </div>
+      <div class="asym-right method-stack">
+        <div class="ruled-block">
+          <h3>Sumber Dataset</h3>
+          <p>Menggunakan korpus publik <code>biznetgio/indonesia-law-qa-embeddings</code> berisi 7.172 artikel tanya-jawab Klinik Hukumonline yang mencakup enam ranah utama (ketenagakerjaan, pertanahan, keluarga, konsumen, pidana, dan utang piutang), dengan pembaruan data terakhir pada 6 Agustus 2024.</p>
+        </div>
+        <div class="ruled-block">
+          <h3>Metodologi</h3>
+          <div class="method-cols">
+            <div class="method-col">
+              <h4>1. Embedding</h4>
+              <p>Membangun indeks padat FAISS (<code>multilingual-e5-large</code>) untuk kemiripan makna sekaligus indeks jarang BM25 untuk istilah hukum yang tepat.</p>
+            </div>
+            <div class="method-col">
+              <h4>2. Hybrid Retrieval</h4>
+              <p>Menulis ulang pertanyaan ke bahasa baku via LLM, lalu menjalankan pencarian paralel FAISS dan BM25 yang digabung lewat RRF (<code>k=60</code>) untuk memilih Top-3 artikel.</p>
+            </div>
+            <div class="method-col">
+              <h4>3. Generation</h4>
+              <p>Konteks dan tautan Top-3 artikel dimasukkan ke <em>system prompt</em> LLM agar ringkasan jawaban hanya merujuk sumber yang ditemukan beserta tautan aslinya.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+"""
+
+TOPICS_LEFT_HTML = """
+<div class="topics-left-copy">
+  <h2 id="topics-h">Pertanyaan yang paling sering dicari</h2>
+  <p>Pilih salah satu persoalan umum di samping untuk langsung melihat ringkasan dan rujukan artikelnya.</p>
+</div>
+"""
+
 TOPICS = [
     ("t-kerja", "Kena PHK mendadak tanpa pesangon, apa yang bisa dilakukan?"),
     ("t-tanah", "Bagaimana cara aman membeli tanah girik?"),
@@ -813,76 +1638,197 @@ TOPICS = [
     ("t-pidana", "Dipukul orang di jalan, bisa lapor polisi?"),
     ("t-utang", "Teman pinjam uang lalu tidak mau bayar, bisa digugat?"),
 ]
-TOPICS_HEAD = """<div><h2>Topik yang sering ditanyakan. <span class="muted">Pilih satu untuk mencoba.</span></h2>
-<p class="sub">Contoh pertanyaan dari enam bidang hukum yang banyak dibahas di Klinik Hukumonline. Kartu langsung mengirim pertanyaannya.</p></div>"""
 
-CLOSE_HTML = f"""
-<section class="close-sec" aria-labelledby="close-h">
-  <h2 id="close-h">Informasi hukum umum, bukan nasihat hukum. <span class="muted">Data sampai Agustus 2024.</span></h2>
-  <p class="sub">Aturan sesudahnya, termasuk KUHP baru yang berlaku 2 Januari 2026, belum tentu tercakup. Untuk sengketa,
-  ancaman pidana, atau tenggat waktu, hubungi advokat, {HELP_LINKS}, atau layanan bantuan hukum di pengadilan setempat.</p>
+HOME_FOOT = f"""
+<div class="site-foot" role="contentinfo">
+  <span class="foot-brand"><span>§</span> {BRAND_NAME}</span>
+  <span class="foot-uni">Teknologi Sains Data, Universitas Airlangga</span>
+</div>
+"""
+
+LEGAL_CLOSE_HTML = f"""
+<div class="disclaimer-notice" role="note">
+  <span class="disclaimer-icon" aria-hidden="true">{_icon(IC["gavel"], 22)}</span>
+  <div>
+    <h2>Informasi hukum umum, bukan nasihat hukum</h2>
+    <p>Asas merangkum informasi dari arsip Klinik Hukumonline (pembaruan data terakhir <strong>6 Agustus 2024</strong>), sehingga aturan sesudahnya termasuk pemberlakuan KUHP baru (UU 1/2023) efektif <strong>2 Januari 2026</strong> belum tentu tercakup. Untuk sengketa, ancaman pidana, atau tenggat hukum mendesak, hubungi advokat, {HELP_LINKS}, atau Posbakum di pengadilan setempat.</p>
+  </div>
+</div>
+{HOME_FOOT}
+"""
+
+GREET_HTML = """<div class="greet-inline"><h1>Tanya hukum</h1><p>Ceritakan persoalan Anda dengan bahasa sehari-hari.</p></div>"""
+
+ASK_NOTE = ("<p class='ask-note'>Enter untuk kirim · Shift+Enter baris baru · Informasi hukum umum, bukan nasihat hukum. "
+            "Hindari menulis nama lengkap atau NIK.</p>")
+
+TEAM_MEMBERS = [
+    ("semaya", "Angkatan 2023", "SD", "Semaya David Petroes Putra", "Teknologi Sains Data · Universitas Airlangga"),
+    ("mentari", "Angkatan 2023", "MF", "Mentari Faiza Kantikinasih", "Teknologi Sains Data · Universitas Airlangga"),
+    ("aiko", "Angkatan 2024", "AA", "Anastasia Aiko Gabriela", "Teknologi Sains Data · Universitas Airlangga"),
+    ("lintang", "Angkatan 2024", "LG", "Lintang Gilardino Alfathoni", "Teknologi Sains Data · Universitas Airlangga"),
+]
+
+_PORTRAIT_SVG = (
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" '
+    'stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">'
+    '<circle cx="12" cy="8.5" r="3.5"/><path d="M5 20c0-3.6 3.1-6 7-6s7 2.4 7 6"/></svg>'
+)
+
+
+def _team_frame(stem: str, init: str, name: str) -> str:
+    uri = _profile_photo_uri(stem)
+    if uri:
+        return f'<div class="team-photo-frame"><img src="{uri}" alt="{html.escape(name)}" loading="lazy"></div>'
+    return f'<div class="team-photo-frame" aria-hidden="true">{_PORTRAIT_SVG}<span class="team-photo-init">{init}</span></div>'
+
+
+_TEAM_CARDS = "".join(
+    f'<li class="team-member">{_team_frame(stem, init, name)}'
+    f'<div><span class="team-cohort">{cohort}</span><span class="team-name">{name}</span>'
+    f'<span class="team-role">{role}</span></div></li>'
+    for stem, cohort, init, name, role in TEAM_MEMBERS
+)
+
+TENTANG_HTML = """
+<section class="about-hero-bleed" aria-labelledby="about-h">
+  <div class="band-inner about-hero-inner">
+    <h1 id="about-h">Tentang &amp; Evaluasi</h1>
+    <p class="about-hero-lead">Dokumentasi arsitektur RAG Asas, keputusan model dan pengindeksan, hasil eksperimen Progress 1–2, serta profil tim penyusun dari Teknologi Sains Data, Universitas Airlangga.</p>
+  </div>
+</section>
+
+<section class="band-slate" aria-labelledby="about-dataset-h">
+  <div class="band-inner">
+    <div class="band-sec-head">
+      <h2 id="about-dataset-h">Dataset &amp; Strategi Re-embedding</h2>
+      <p class="band-sec-sub">Korpus publik <code>biznetgio/indonesia-law-qa-embeddings</code> (Apache-2.0) berisi arsip tanya-jawab Klinik Hukumonline per 6 Agustus 2024.</p>
+    </div>
+    <div class="dataset-cols">
+      <div class="dataset-col">
+        <h3>Skema Korpus &amp; Karakteristik</h3>
+        <p>Setiap entri memuat <code>title</code>, <code>question</code> (median 38 kata), <code>summarize</code> (median 129 kata), <code>answer</code> (ulasan hukum lengkap beserta dasar UU/PP/Putusan MA, median 829 kata), dan tautan <code>source</code>. Korpus terdiri dari 97,2% artikel berbahasa Indonesia dan 2,8% berbahasa Inggris (rubrik ekspatriat) dengan istilah serapan seperti <em>Force Majeure</em> dan <em>NDA</em>.</p>
+      </div>
+      <div class="dataset-col">
+        <h3>Alasan Re-embedding</h3>
+        <p>Vektor bawaan OpenAI 1536-dim pada dataset asli diganti seluruhnya dengan matriks baru <code>7.172 × 1024</code> memakai <code>intfloat/multilingual-e5-large</code> khusus pada gabungan <code>title + question + summarize</code>. Kolom <code>answer</code> tidak di-embed agar bebas <em>boilerplate</em> navigasi serta menghindari <em>embedding dilution</em> dan pemotongan batas 512 token.</p>
+      </div>
+      <div class="dataset-col">
+        <h3>Batasan Ruang Lingkup</h3>
+        <p>Karena arsip berhenti pada <strong>6 Agustus 2024</strong>, perubahan regulasi setelahnya—termasuk pemberlakuan KUHP baru (UU 1/2023) efektif <strong>2 Januari 2026</strong>—belum tentu tercakup. Tiap artikel juga menjawab satu kasus spesifik, sehingga keluaran sistem bersifat informasi hukum umum.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="band-white" aria-labelledby="about-method-h">
+  <div class="band-inner">
+    <div class="band-sec-head">
+      <h2 id="about-method-h">Arsitektur &amp; Metodologi RAG</h2>
+      <p class="band-sec-sub">Empat tahap berurutan dari pertanyaan sehari-hari pengguna hingga jawaban terverifikasi tautan sumber.</p>
+    </div>
+    <div class="alt-rows">
+      <div class="alt-row">
+        <div><h3 class="alt-row-title"><span class="alt-row-num">01 ·</span> Query Rewriting — Penulisan Ulang Pra-pencarian</h3></div>
+        <div><p class="alt-row-desc">Pertanyaan berbahasa kasual ditulis ulang oleh LLM menjadi 3–8 kata kunci hukum baku agar lebih selaras dengan istilah perundang-undangan di korpus (dapat diaktifkan atau dimatikan saat pengujian).</p></div>
+      </div>
+      <div class="alt-row">
+        <div><p class="alt-row-desc">Indeks padat <code>FAISS IndexFlatIP</code> dibangun dengan <code>intfloat/multilingual-e5-large</code> (prefiks <code>query:</code>/<code>passage:</code>; peringkat #1 benchmark Lazarus NLP: MIRACL nDCG@10 76,16%, TyDiQA 97,44%) dan dipasangkan dengan <code>BM25Okapi</code> agar nomor pasal/UU eksak tetap tertangkap.</p></div>
+        <div><h3 class="alt-row-title"><span class="alt-row-num">02 ·</span> Dual Indexing — FAISS <code>multilingual-e5-large</code> + <code>BM25Okapi</code></h3></div>
+      </div>
+      <div class="alt-row">
+        <div><h3 class="alt-row-title"><span class="alt-row-num">03 ·</span> Hybrid Retrieval — Reciprocal Rank Fusion (<code>k=60</code>)</h3></div>
+        <div><p class="alt-row-desc">Pencarian semantik FAISS dan leksikal BM25 dijalankan paralel lalu digabung lewat <em>Reciprocal Rank Fusion</em> (<code>1 / (60 + rank)</code>) tanpa pelatihan ulang pembobot untuk memilih Top-3 artikel rujukan.</p></div>
+      </div>
+      <div class="alt-row">
+        <div><p class="alt-row-desc">Konteks gabungan <code>title + summarize + answer[:1500] + source</code> dari Top-3 artikel dikirim ke LLM via OpenRouter (<code>temperature=0.2</code>) dengan <em>system prompt</em> ketat agar hanya menjawab dari sumber yang ditemukan serta menyertakan tautan aslinya.</p></div>
+        <div><h3 class="alt-row-title"><span class="alt-row-num">04 ·</span> Grounded Generation — Penyusunan Jawaban &amp; Tautan Rujukan</h3></div>
+      </div>
+    </div>
+  </div>
 </section>
 """
 
-HOME_FOOT = "<p class='foot'>Isi artikel milik Klinik Hukumonline, dari dataset Hugging Face biznetgio/indonesia-law-qa-embeddings. UAS NLP Kelompok B.</p>"
+EVAL_HTML = f"""
+<section class="band-slate" aria-labelledby="eval-h">
+  <div class="band-inner">
+    <div class="band-sec-head">
+      <h2 id="eval-h">Evaluasi &amp; Eksperimen</h2>
+      <p class="band-sec-sub">Pengujian bertahap: tolok ukur retrieval dasar (Progress 1), uji panjang kueri dan guardrail anti-halusinasi (Progress 2), serta evaluasi generasi multi-LLM.</p>
+    </div>
+    <div class="eval-alt-list">
+      <div class="eval-alt-row">
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th>Metode pencarian</th><th>Hit@1</th><th>Hit@3</th><th>MRR</th></tr></thead>
+            <tbody>
+              <tr><td>E5-Large (FAISS)</td><td class="num">65,0%</td><td class="num">90,0%</td><td class="num">0,772</td></tr>
+              <tr><td>BM25</td><td class="num">50,0%</td><td class="num">80,0%</td><td class="num">0,669</td></tr>
+              <tr><td><strong>Hybrid RRF</strong></td><td class="num"><strong>72,5%</strong></td><td class="num"><strong>90,0%</strong></td><td class="num"><strong>0,815</strong></td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="eval-alt-copy">
+          <h3>Progress 1 · 40 Pertanyaan: Tolok Ukur Retrieval Dasar</h3>
+          <p>Hybrid RRF unggul pada Hit@1 (<code>72,5%</code>) dan MRR (<code>0,815</code>) karena memadukan pemahaman makna parafrase dari <code>multilingual-e5-large</code> dengan kecocokan istilah hukum presisi dari <code>BM25</code>. Uji awal 40 soal menggunakan kecocokan kata kunci judul artikel.</p>
+        </div>
+      </div>
 
-GREET_HTML = """<div class="greet"><h1>Tanya hukum.</h1><p>Ceritakan keadaannya dengan bahasa sehari-hari.</p></div>"""
+      <div class="eval-alt-row is-flipped">
+        <div class="eval-alt-copy">
+          <h3>Progress 2 · 100 Pertanyaan: Eksperimen Panjang Pertanyaan</h3>
+          <p>Pada 100 soal uji (50 pendek, 50 panjang), kueri pendek yang diringkas (<code>n=32</code>) membuat performa <code>BM25</code> turun ke R@1 <code>0,62</code> (MRR@10 <code>0,730</code>), sementara Dense E5 tetap sangat stabil (R@1 <code>0,94</code>, MRR@10 <code>0,969</code>). Pada pertanyaan panjang (<code>n=50</code>), ketiga metode mencapai R@1 <code>1,00</code>.</p>
+        </div>
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th>Kelompok uji</th><th>Metode</th><th>n</th><th>R@1</th><th>R@3</th><th>MRR@10</th></tr></thead>
+            <tbody>
+              <tr><td>Pendek diringkas</td><td>BM25</td><td class="num">32</td><td class="num">0,62</td><td class="num">0,84</td><td class="num">0,730</td></tr>
+              <tr><td>Pendek diringkas</td><td>Dense (E5+FAISS)</td><td class="num">32</td><td class="num">0,94</td><td class="num">1,00</td><td class="num">0,969</td></tr>
+              <tr><td>Pendek diringkas</td><td>Hybrid (RRF)</td><td class="num">32</td><td class="num">0,81</td><td class="num">0,94</td><td class="num">0,874</td></tr>
+              <tr><td>Pendek asli</td><td>Hybrid (RRF)</td><td class="num">18</td><td class="num">1,00</td><td class="num">1,00</td><td class="num">1,000</td></tr>
+              <tr><td>Panjang</td><td>BM25 / Dense / Hybrid</td><td class="num">50</td><td class="num">1,00</td><td class="num">1,00</td><td class="num">1,000</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
 
-ASK_NOTE = ("<p class='ask-note'>Jawaban disusun otomatis sebagai informasi hukum umum dan panduan awal, bukan nasihat hukum. "
-            "Hindari menulis data pribadi seperti nama lengkap atau nomor identitas.</p>")
+      <div class="eval-alt-row">
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th>Pengujian Progress 2</th><th>Ukuran / Cakupan</th><th>Hasil &amp; Status</th></tr></thead>
+            <tbody>
+              <tr>
+                <td>Uji guardrail anti-halusinasi (15 soal)</td>
+                <td>Ambang relevansi <code>0,815</code>, 5 artikel / 6 potongan, cek klaim otomatis</td>
+                <td class="status-cell">Halusinasi turun 14/15 → 3/15 · Non-hukum 5/5 ditolak jujur</td>
+              </tr>
+              <tr>
+                <td>Evaluasi generasi multi-LLM (40 soal)</td>
+                <td>Gemma, Qwen, Luna (<code>sacreBLEU</code>, <code>ROUGE-1/2/L</code>, <code>BERTScore</code> + rubrik 1–5)</td>
+                <td class="status-cell"><span class="status-tag">Siap dijalankan</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="eval-alt-copy">
+          <h3>Progress 2 · Guardrail &amp; LLM: Anti-Halusinasi &amp; Evaluasi Generasi</h3>
+          <p>Penambahan ambang relevansi <code>0,815</code> dan verifikasi klaim menekan halusinasi dari <code>14/15</code> menjadi <code>3/15</code> sekaligus menolak <code>5/5</code> pertanyaan non-hukum. Evaluasi generasi multi-LLM tetap didampingi rubrik manual 1–5 karena <code>BLEU</code>/<code>ROUGE</code>/<code>BERTScore</code> hanya mengukur kemiripan teks.</p>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
 
-CARA_KERJA_HTML = """
-<div class="page-head"><h1>Cara kerja</h1>
-<p>Lima langkah dari pertanyaan Anda sampai jawaban dan sumbernya. Teknik ini disebut Retrieval-Augmented Generation (RAG).</p></div>
-<ol class="steps">
-  <li><div class="n">1</div><h3>Pertanyaan masuk</h3><p>Anda menulis dengan bahasa sehari-hari. Sistem dapat mengubahnya dulu menjadi istilah hukum yang lebih baku agar pencarian lebih tepat.</p></li>
-  <li><div class="n">2</div><h3>Mencari artikel</h3><p>Pertanyaan dicocokkan dengan 7.172 artikel lewat kemiripan makna (multilingual-e5-large) dan kecocokan kata kunci (BM25). Kedua peringkat digabung dengan Reciprocal Rank Fusion.</p></li>
-  <li><div class="n">3</div><h3>Memilih rujukan</h3><p>Tiga artikel teratas diambil: judul, ringkasan, dan sebagian ulasannya.</p></li>
-  <li><div class="n">4</div><h3>Menyusun jawaban</h3><p>Artikel dan pertanyaan diberikan ke model bahasa (LLM) dengan instruksi menjawab hanya dari artikel dan mengaku bila informasinya tidak ada.</p></li>
-  <li><div class="n">5</div><h3>Jawaban dan sumber</h3><p>Jawaban ditampilkan bersama tautan artikel rujukan supaya bisa diperiksa sendiri.</p></li>
-</ol>
-<p class="callout"><strong>Catatan:</strong> "jawab hanya dari artikel" adalah instruksi kepada model, bukan jaminan.
-Seberapa sering model tetap mengarang sedang diuji; hasilnya akan dicantumkan di halaman Tentang &amp; evaluasi.</p>
-"""
-
-TENTANG_HTML = """
-<div class="page-head"><h1>Tentang &amp; evaluasi</h1>
-<p>Dari mana jawaban berasal, apa batasnya, dan bagaimana sistem ini diuji.</p></div>
-<div class="facts">
-  <div><div class="v">7.172</div><div class="l">artikel tanya-jawab Klinik Hukumonline</div></div>
-  <div><div class="v">6 Agustus 2024</div><div class="l">terakhir diperbarui (riwayat dataset di Hugging Face)</div></div>
-  <div><div class="v">38 / 129 / 829</div><div class="l">median jumlah kata pertanyaan, ringkasan, dan ulasan lengkap (dihitung tim)</div></div>
-</div>
-<p>Sumber: dataset Hugging Face <code>biznetgio/indonesia-law-qa-embeddings</code>.
-Lisensi apache-2.0 menurut pengunggah; isi artikel milik Klinik Hukumonline.</p>
-<p class="callout"><strong>Keterbatasan:</strong> sebagian artikel ditulis sebelum KUHP baru (UU 1/2023) berlaku pada
-2 Januari 2026, jadi jawaban pidana bisa usang. Ada artikel berbahasa Inggris. Satu artikel menjawab satu pertanyaan
-tertentu, sehingga belum tentu cocok dengan keadaan pribadi Anda.</p>
-"""
-
-EVAL_MD = """
-## Evaluasi <span class="status">Progress 2, sedang berjalan</span>
-
-| Pengujian | Ukuran | Status |
-|:--|:--|:--|
-| Ketahanan terhadap parafrase (40 pertanyaan) | Recall@k, Precision@k, MRR | sedang berjalan |
-| Pertanyaan pendek (3–5 kata) vs panjang | Hit@k / MRR per kelompok | sedang berjalan |
-| Metode pencarian: BM25, FAISS e5, hybrid | Recall, Precision | sedang berjalan |
-| Kualitas jawaban beberapa LLM (Gemma, Qwen, pembanding) | BLEU, ROUGE, BERTScore + penilaian manual 1–5 | sedang berjalan |
-| Pertanyaan baru di luar dataset | menolak vs mengarang (dibaca manual) | sedang berjalan |
-
-BLEU, ROUGE, dan BERTScore hanya mengukur **kemiripan teks** dengan jawaban Klinik Hukumonline,
-bukan kebenaran hukum. Hasil akan ditambahkan di sini setelah pengujian selesai.
-
-### Hasil awal (Progress 1)
-| Metode pencarian | Hit@1 | Hit@3 | MRR |
-|:--|--:|--:|--:|
-| Kemiripan makna (FAISS e5) | 65,0% | 90,0% | 0,772 |
-| Kata kunci (BM25) | 50,0% | 80,0% | 0,669 |
-| Gabungan (RRF) | 72,5% | 90,0% | 0,815 |
-
-Keterbatasan: hanya 40 pertanyaan (1 pertanyaan = 2,5 poin), dan "benar" dinilai dari kata kunci di judul
-artikel, bukan dari ID artikel yang tepat. Angka ini indikasi awal, bukan akurasi final.
+<section class="band-white" aria-labelledby="team-h">
+  <div class="band-inner">
+    <div class="band-sec-head">
+      <h2 id="team-h">Tim Penyusun</h2>
+      <p class="band-sec-sub">Mahasiswa Program Studi Teknologi Sains Data, Universitas Airlangga · Proyek Akhir (UAS) mata kuliah Natural Language Processing.</p>
+    </div>
+    <ul class="team-grid-2x2">{_TEAM_CARDS}</ul>
+  </div>
+</section>
 """
 
 
@@ -920,31 +1866,19 @@ def _msg_role(msg):
     return msg.get("role") if isinstance(msg, dict) else getattr(msg, "role", None)
 
 
-def _summary_title(msgs, first_q: str) -> str:
-    """Judul riwayat = rangkuman singkat percakapan oleh LLM (3–7 kata); cadangan: potongan pertanyaan pertama."""
-    fallback = first_q[:60] + ("…" if len(first_q) > 60 else "")
-    if not rag_core.get_api_key():
-        return fallback
-    answer_snip = next((m["content"] for m in msgs if m["role"] == "assistant"), "")[:600]
-    prompt = [
-        {"role": "system", "content": "Buat judul singkat 3 sampai 7 kata dalam bahasa Indonesia yang merangkum topik "
-                                      "percakapan hukum berikut. Tulis judulnya saja, tanpa tanda kutip, tanpa titik."},
-        {"role": "user", "content": f"Pertanyaan: {first_q}\n\nAwal jawaban: {answer_snip}"},
-    ]
-    t = rag_core.call_llm(prompt, temperature=0.2, max_tokens=30)
-    t = t.strip().strip('"\'“”*#').splitlines()[0].strip().rstrip(".") if t else ""
-    if not t or t.startswith("[Error") or len(t) > 70:
-        return fallback
-    return t
+def _short_title(first_q: str) -> str:
+    """Judul riwayat singkat tanpa panggilan LLM tambahan (mencegah race condition saat menyimpan)."""
+    clean = " ".join((first_q or "").split())
+    return clean[:58] + ("…" if len(clean) > 58 else "")
 
 
 def _history_choices(saved):
     """Pilihan menu riwayat: (label tampil, id percakapan), terbaru di atas."""
-    return [(f"{c['title']}  ·  {c['time']}", c["id"]) for c in (saved or [])]
+    return [(c["title"], c["id"]) for c in (saved or [])]
 
 
-def save_chat(history, cur_id, saved):
-    """Simpan/perbarui percakapan aktif ke riwayat di browser (localStorage, hanya di perangkat ini)."""
+def save_chat(history, cur_id, saved, src_html=SOURCES_EMPTY, src_count=0):
+    """Simpan/perbarui percakapan aktif beserta artikel rujukannya ke localStorage."""
     saved = list(saved or [])
     msgs = [{"role": _msg_role(m), "content": _msg_text(m)} for m in (history or [])
             if _msg_role(m) in ("user", "assistant") and PENDING_MSG not in _msg_text(m)]
@@ -953,18 +1887,23 @@ def save_chat(history, cur_id, saved):
     first_q = next(m["content"] for m in msgs if m["role"] == "user")
     old = next((c for c in saved if cur_id and c.get("id") == cur_id), None)
     cur_id = cur_id or str(time.time_ns())
-    title = old["title"] if old else _summary_title(msgs, first_q)   # judul dibuat sekali per percakapan
-    entry = {"id": cur_id, "title": title, "time": time.strftime("%d/%m %H:%M"), "messages": msgs}
+    title = old["title"] if old else _short_title(first_q)
+    entry = {
+        "id": cur_id, "title": title, "time": time.strftime("%d/%m %H:%M"),
+        "messages": msgs, "sources_html": src_html or SOURCES_EMPTY, "sources_count": int(src_count or 0),
+    }
     saved = [entry] + [c for c in saved if c.get("id") != cur_id]
     saved = saved[:MAX_SAVED_CHATS]
     return saved, cur_id, gr.update(choices=_history_choices(saved), value=None)
 
 
 def open_chat(chat_id, saved):
-    """Buka percakapan lama dari menu riwayat."""
+    """Buka percakapan lama dari menu riwayat beserta artikel rujukannya."""
     for c in saved or []:
         if c.get("id") == chat_id:
-            return c["messages"], chat_id, SOURCES_EMPTY, gr.update(label="Artikel rujukan", open=False)
+            s_html = c.get("sources_html") or SOURCES_EMPTY
+            n = int(c.get("sources_count") or 0)
+            return c["messages"], chat_id, s_html, n
     return gr.update(), gr.update(), gr.update(), gr.update()
 
 
@@ -980,27 +1919,34 @@ def add_user_turn(question, history):
 
 
 def answer_in_chat(question, model_choice, method_label, use_rewriter, top_k, prompt_label, history):
-    """Langkah 2: jalankan pipeline yang sama (answer()) lalu ganti penanda proses dengan jawaban."""
+    """Langkah 2: jalankan pipeline dengan pembaruan tahap dan ganti penanda proses dengan jawaban."""
     history = list(history or [])
     if not question:
-        return history, gr.update(), gr.update(), gr.update(), gr.update()
+        yield history, gr.update(), gr.update(), gr.update(), gr.update(), gr.update()
+        return
+
+    # Tahap 1: indikasi pencarian aktif
+    stage_msg = "Sedang mencari artikel Klinik Hukumonline yang paling relevan…"
+    if history and _msg_role(history[-1]) == "assistant" and PENDING_MSG in _msg_text(history[-1]):
+        history[-1] = {"role": "assistant", "content": stage_msg}
+        yield history, gr.update(), gr.update(), gr.update(), gr.update(), gr.update()
+
+    failed_restore = gr.update()
     try:
         result = answer(question, model_choice, method_label, use_rewriter, top_k, prompt_label)
         answer_md = result[0].get("value", "") if isinstance(result[0], dict) else str(result[0])
-        rows = result[3]
-        n = len(rows or [])
-        extra = result[1:] + (gr.update(label=f"Artikel rujukan ({n} artikel)" if n else "Artikel rujukan",
-                                        open=bool(n)),)
-        answer_md = _with_sources(answer_md, rows)
-    except Exception as e:  # gr.Error dari answer() tampil di chat, bukan hilang
+        src_html, info_md, table_html, n = result[1], result[2], result[3], result[4]
+    except Exception as e:
         answer_md = _label("Jawaban belum bisa dibuat", "warn") + "\n\n" + html.escape(getattr(e, "message", str(e)))
-        extra = (gr.update(), gr.update(), gr.update(), gr.update(open=False))
+        src_html, info_md, table_html, n = gr.update(), gr.update(), gr.update(), 0
+        failed_restore = question  # kembalikan pertanyaan ke kotak input agar mudah dikirim ulang
+
     last = history[-1] if history else None
-    if last is not None and _msg_role(last) == "assistant" and PENDING_MSG in _msg_text(last):
+    if last is not None and _msg_role(last) == "assistant" and (_msg_text(last) in (PENDING_MSG, stage_msg)):
         history[-1] = {"role": "assistant", "content": answer_md}
     else:
         history += [{"role": "user", "content": question}, {"role": "assistant", "content": answer_md}]
-    return (history, *extra)
+    yield history, src_html, info_md, table_html, n, failed_restore
 
 
 def _filter_choices(query, saved):
@@ -1016,7 +1962,7 @@ def _filter_choices(query, saved):
 def _hist_update(saved, query="", value=None):
     items = _filter_choices(query, saved)
     if not saved:
-        info = "<p class='side-empty'>Belum ada riwayat. Percakapan tersimpan otomatis setelah jawaban pertama.</p>"
+        info = "<p class='side-empty'>Belum ada riwayat. Percakapan tersimpan otomatis di perangkat ini.</p>"
     elif not items:
         info = "<p class='side-empty'>Tidak ada riwayat yang cocok.</p>"
     else:
@@ -1028,7 +1974,20 @@ def _hist_update(saved, query="", value=None):
 TOGGLE_SIDE_JS = """
 () => {
   const s = document.querySelector('.chat-shell'); if (!s) return;
-  if (window.innerWidth <= 820) s.classList.toggle('side-open'); else s.classList.toggle('side-closed');
+  if (window.innerWidth <= 820) {
+    const opened = s.classList.toggle('side-open');
+    if (opened) {
+      const target = s.querySelector('.chat-side button, .chat-side input');
+      if (target) target.focus();
+    } else {
+      const t = document.querySelector('button.side-reopen-btn');
+      if (t) t.focus();
+    }
+  } else {
+    const closed = s.classList.toggle('side-closed');
+    const target = closed ? document.querySelector('button.side-reopen-btn') : document.querySelector('button.side-icon-btn');
+    if (target) target.focus();
+  }
 }
 """
 CLOSE_SIDE_MOBILE_JS = """
@@ -1042,199 +2001,200 @@ def build_ui() -> gr.Blocks:
     has_key = bool(rag_core.get_api_key())
     mode_html = "" if has_key else "<span class='mode-pill'>Mode cari artikel</span>"
 
-    with gr.Blocks(title=f"{BRAND_NAME}: chatbot informasi hukum", fill_width=True) as demo:
-        with gr.Column(elem_classes="shell"):
-            # ---------------- bar atas (navigasi semua halaman)
-            with gr.Row(elem_classes="topbar", equal_height=False):
-                with gr.Column(scale=1, elem_classes="brand-cell"):
-                    gr.HTML(BRAND_HTML, padding=False)
-                with gr.Row(elem_classes="topnav"):
-                    nav = {
-                        "beranda": gr.Button(NAV_LABELS["beranda"], variant="primary", elem_classes="nav-btn", scale=0),
-                        "tanya": gr.Button(NAV_LABELS["tanya"], variant="secondary", elem_classes="nav-btn", scale=0),
-                        "cara": gr.Button(NAV_LABELS["cara"], variant="secondary", elem_classes="nav-btn", scale=0),
-                        "tentang": gr.Button(NAV_LABELS["tentang"], variant="secondary", elem_classes="nav-btn", scale=0),
-                    }
+    with gr.Blocks(title=f"{BRAND_NAME}: asisten informasi hukum", fill_width=True) as demo:
+        with gr.Column(elem_classes=["shell", "is-home"]):
+            # ---------------- bar atas (terintegrasi di hero pada Beranda, bilah putih pada halaman lain)
+            with gr.Column(elem_classes="topbar-wrap"):
+                with gr.Row(elem_classes="topbar", equal_height=False):
+                    with gr.Column(scale=1, elem_classes="brand-cell"):
+                        gr.HTML(BRAND_HTML, padding=False)
+                    with gr.Row(elem_classes="topnav"):
+                        nav = {
+                            "beranda": gr.Button(NAV_LABELS["beranda"], variant="primary", elem_classes="nav-btn", scale=0),
+                            "tanya": gr.Button(NAV_LABELS["tanya"], variant="secondary", elem_classes="nav-btn", scale=0),
+                            "tentang": gr.Button(NAV_LABELS["tentang"], variant="secondary", elem_classes="nav-btn", scale=0),
+                        }
 
             # ---------------- area kerja
             with gr.Column(elem_classes="workspace"):
                 with gr.Tabs(elem_classes="main-tabs") as tabs:
-                    # ======== Beranda
+                    # ======== Beranda (1. Dark Judicial-Slate Hero -> 2. Apa itu Asas -> 3. Topik -> 4. Soft Teal Verification -> 5. Disclaimer & Footer)
                     with gr.Tab("Beranda", id="beranda"):
-                        with gr.Row(elem_classes="hero-grid", equal_height=False):
-                            with gr.Column(scale=11, elem_classes="hero-copy"):
-                                gr.HTML(HERO_HTML, padding=False)
-                                with gr.Row(elem_classes=["askbar", "hero-ask", "enter", "enter-2"]):
-                                    hq = gr.Textbox(show_label=False, container=False, lines=1, max_lines=6, scale=1,
-                                                    label="Pertanyaan hukum Anda",
-                                                    placeholder="Contoh: gaji lembur saya tidak dibayar, lapor ke mana?")
-                                    hbtn = gr.Button("Ajukan pertanyaan", variant="primary", elem_classes="send", scale=0)
-                                with gr.Row(elem_classes=["hero-actions", "enter", "enter-3"]):
-                                    hhow = gr.Button("Lihat cara kerja", variant="secondary", scale=0)
-                            with gr.Column(scale=9, elem_classes="hero-visual"):
-                                gr.HTML(HERO_FRAME, padding=False)
-                        gr.HTML(HOME_BELOW, padding=False)
-                        with gr.Column(elem_classes="topics-sec"):
-                            gr.HTML(TOPICS_HEAD, padding=False)
-                            with gr.Row(elem_classes="topics"):
-                                topic_btns = [gr.Button(text, elem_classes=["topic", cls]) for cls, text in TOPICS]
-                        with gr.Column(elem_classes="close-band"):
-                            gr.HTML(CLOSE_HTML, padding=False)
-                            with gr.Row(elem_classes="close-actions"):
-                                hask2 = gr.Button("Ajukan pertanyaan", variant="primary", scale=0)
-                        gr.HTML(HOME_FOOT, padding=False)
+                        with gr.Column(elem_classes="hero-bleed"):
+                            gr.HTML('<div class="hero-bg-photo" aria-hidden="true"></div><div class="hero-bg-scrim" aria-hidden="true"></div>',
+                                    padding=False, elem_classes="hero-bg-layer")
+                            with gr.Row(elem_classes="hero-inner", equal_height=False):
+                                with gr.Column(scale=0, elem_classes="hero-glyph-col"):
+                                    gr.HTML(HERO_GLYPH_HTML, padding=False)
+                                with gr.Column(scale=1, elem_classes="hero-stack-col"):
+                                    gr.HTML(HERO_STACK_HTML, padding=False)
+                                    with gr.Row(elem_classes="hero-ctas", equal_height=False):
+                                        hero_go_btn = gr.Button("Mulai tanya hukum →", variant="primary", elem_classes="hero-cta-primary", scale=0)
+                                        gr.HTML(HERO_SECONDARY_CTA_HTML, padding=False)
 
-                    # ======== Tanya hukum: sidebar riwayat + area chat
+                        gr.HTML(APA_ITU_ASAS_HTML, padding=False)
+
+                        gr.HTML(DATASET_METODOLOGI_HTML, padding=False)
+
+                        with gr.Column(elem_classes="band-topics"):
+                            with gr.Row(elem_classes="topics-split", equal_height=False):
+                                with gr.Column(scale=5, elem_classes="topics-left"):
+                                    gr.HTML(TOPICS_LEFT_HTML, padding=False)
+                                    open_chat_btn = gr.Button("Buka ruang Tanya hukum →", elem_classes="open-chat-link", scale=0)
+                                with gr.Column(scale=7, elem_classes="topics-list"):
+                                    topic_btns = [gr.Button(text, elem_classes=["topic-row", cls]) for cls, text in TOPICS]
+
+                        with gr.Column(elem_classes="band-close"):
+                            with gr.Column(elem_classes="band-inner"):
+                                gr.HTML(LEGAL_CLOSE_HTML, padding=False)
+
+                    # ======== Tanya hukum: full-bleed edge-to-edge workspace
                     with gr.Tab("Tanya hukum", id="tanya"):
-                        with gr.Row(elem_classes="chat-shell", equal_height=False):
-                            with gr.Column(scale=0, min_width=280, elem_classes="chat-side"):
-                                with gr.Row(elem_classes="side-top"):
-                                    gr.HTML(SIDE_HEAD_HTML, padding=False)
-                                    side_close = gr.Button("Tutup panel riwayat", elem_classes="side-close", scale=0)
-                                new_chat = gr.Button("Percakapan baru", elem_classes="side-new")
-                                search = gr.Textbox(show_label=False, container=False, lines=1, max_lines=1,
-                                                    label="Cari riwayat percakapan",
-                                                    placeholder="Cari riwayat…", elem_classes="side-search")
-                                gr.HTML("<p class='side-label'>Riwayat</p>", padding=False)
-                                hist = gr.Radio(choices=[], value=None, show_label=False, container=False,
-                                                label="Riwayat percakapan", elem_classes="side-hist")
-                                hist_info = gr.HTML("", padding=False)
-                                del_hist = gr.Button("Hapus semua riwayat", elem_classes="side-del")
-                                gr.HTML(SIDE_NOTE, padding=False)
+                        with gr.Column(elem_classes=["tab-inner", "tanya-inner"]):
+                            with gr.Row(elem_classes="chat-shell", equal_height=False):
+                                with gr.Column(scale=0, min_width=256, elem_classes="chat-side"):
+                                    with gr.Row(elem_classes="side-top"):
+                                        gr.HTML(SIDE_BRAND_HTML, padding=False)
+                                        side_hide = gr.Button(" ", elem_classes="side-icon-btn", scale=0)
+                                    new_chat = gr.Button("+ Percakapan baru", elem_classes="side-new")
+                                    gr.HTML("<p class='side-label'>Riwayat percakapan</p>", padding=False)
+                                    hist = gr.Radio(choices=[], value=None, show_label=False, container=False,
+                                                    label="Riwayat percakapan", elem_classes="side-hist")
+                                    hist_info = gr.HTML("", padding=False)
+                                    del_target = gr.Textbox(show_label=False, container=False, elem_classes="del-target-box")
+                                    del_trigger = gr.Button(" ", elem_classes="del-trigger-btn")
 
-                            with gr.Column(scale=1, elem_classes="chat-main"):
-                                with gr.Row(elem_classes="ask-top"):
-                                    side_toggle = gr.Button("Riwayat", variant="secondary", size="sm",
-                                                            elem_classes="side-toggle", scale=0)
-                                    if mode_html:
-                                        gr.HTML(mode_html, padding=False)
-                                gr.HTML(GREET_HTML, padding=False)
-                                chat = gr.Chatbot(height="clamp(320px, calc(100vh - 470px), 560px)",
-                                                  layout="bubble", show_label=False,
-                                                  elem_classes="chat-history", placeholder="Percakapan Anda akan muncul di sini.")
-                                with gr.Row(elem_classes="askbar"):
-                                    q = gr.Textbox(show_label=False, container=False, lines=1, max_lines=6, scale=1,
-                                                   label="Pertanyaan hukum Anda",
-                                                   placeholder="Tulis pertanyaan Anda di sini…")
-                                    btn = gr.Button("Kirim pertanyaan", variant="primary", elem_classes="send", scale=0)
-                                gr.HTML(ASK_NOTE, padding=False)
-                                with gr.Accordion("Artikel rujukan untuk pertanyaan terakhir", open=False,
-                                                  elem_classes="sources-accordion") as sources_acc:
-                                    src = gr.HTML(SOURCES_EMPTY, padding=False)
-                                with gr.Row(elem_classes="chips"):
-                                    chips = [gr.Button(e, size="sm", elem_classes="chip") for e in EXAMPLES]
+                                with gr.Column(scale=1, elem_classes=["chat-main", "is-empty"]):
+                                    with gr.Row(elem_classes="chat-topbar", equal_height=False):
+                                        with gr.Row(elem_classes="chat-topbar-left"):
+                                            side_show = gr.Button(" ", elem_classes="side-reopen-btn", scale=0)
+                                        with gr.Row(elem_classes="chat-topbar-nav"):
+                                            chat_nav = {
+                                                "beranda": gr.Button(NAV_LABELS["beranda"], variant="secondary", elem_classes="chat-nav-btn", scale=0),
+                                                "tanya": gr.Button(NAV_LABELS["tanya"], variant="primary", elem_classes="chat-nav-btn", scale=0),
+                                                "tentang": gr.Button(NAV_LABELS["tentang"], variant="secondary", elem_classes="chat-nav-btn", scale=0),
+                                            }
+                                    with gr.Column(elem_classes="chat-body-wrap"):
+                                        gr.HTML('<div class="chat-welcome-block"><h1 class="chat-welcome-h">Ajukan pertanyaan Anda.</h1></div>', padding=False)
+                                        chat = gr.Chatbot(layout="bubble", show_label=False, sanitize_html=False, elem_classes="chat-history")
+                                        with gr.Row(elem_classes="askbar"):
+                                            q = gr.Textbox(show_label=False, container=False, lines=1, max_lines=6, scale=1,
+                                                           label="Pertanyaan hukum Anda",
+                                                           placeholder="Tulis pertanyaan hukum Anda…")
+                                            btn = gr.Button(" ", variant="primary", elem_classes="send-icon-btn", scale=0)
+                                            stop_btn = gr.Button(" ", variant="secondary", elem_classes="stop-btn", scale=0, visible=False)
+                                        src = gr.State(SOURCES_EMPTY)
 
-                                with gr.Accordion("Panel pengujian: bandingkan metode dan lihat detail",
-                                                  open=False, elem_classes="exp-acc"):
-                                    gr.Markdown("Untuk demo dan evaluasi: bandingkan metode pencarian, model, dan jumlah rujukan. "
-                                                "Nilai default adalah konfigurasi yang dipakai tim.")
-                                    with gr.Row():
-                                        model = gr.Dropdown(models, value=default_model, allow_custom_value=True,
-                                                            label="Model bahasa (LLM)",
-                                                            info="Model yang menyusun jawaban (ID OpenRouter).")
-                                        method = gr.Radio(list(METHODS), value=list(METHODS)[0], label="Cara mencari artikel")
-                                    with gr.Row():
-                                        rewriter = gr.Checkbox(value=True, label="Ubah pertanyaan ke istilah hukum sebelum mencari",
-                                                               info="Query rewriter: memakai LLM, menambah waktu ±1–3 detik.")
-                                        top_k = gr.Slider(1, 10, value=3, step=1, label="Jumlah artikel rujukan",
-                                                          info="Lebih banyak = konteks lebih luas tapi lebih panjang.")
-                                    prompt = gr.Radio(list(PROMPTS), value=list(PROMPTS)[0], label="Instruksi ke model")
-                                    gr.Markdown("#### Detail hasil terakhir")
-                                    info = gr.Markdown()
-                                    table = gr.Dataframe(headers=["#", "Judul", "Skor", "Peringkat dense", "Peringkat BM25", "URL"],
-                                                         interactive=False, wrap=True)
+                                model = gr.State(default_model)
+                                method = gr.State(list(METHODS)[0])
+                                rewriter = gr.State(True)
+                                top_k = gr.State(3)
+                                prompt = gr.State(list(PROMPTS)[0])
+                                info = gr.State("")
+                                detail_table = gr.State("")
 
-                    with gr.Tab("Cara kerja", id="cara"):
-                        gr.HTML(CARA_KERJA_HTML, padding=False)
-
+                    # ======== Tentang & evaluasi (Editorial Deep-Dive)
                     with gr.Tab("Tentang & evaluasi", id="tentang"):
-                        gr.HTML(TENTANG_HTML, padding=False)
-                        gr.Markdown(EVAL_MD)
+                        with gr.Column(elem_classes="about-tab-col"):
+                            gr.HTML(TENTANG_HTML, padding=False, elem_classes="about-html-block")
+                            gr.HTML(EVAL_HTML, padding=False, elem_classes="about-html-block")
+                            with gr.Column(elem_classes="band-close"):
+                                gr.HTML(LEGAL_CLOSE_HTML, padding=False)
 
-        # ---------------- navigasi
+        # ---------------- navigasi (3 tab + hash URL)
         nav_btns = [nav[p] for p in PAGES]
 
         def go(target):
             return [gr.Tabs(selected=target)] + [
                 gr.update(variant="primary" if p == target else "secondary") for p in PAGES]
 
-        for p in PAGES:
-            nav[p].click(lambda t=p: go(t), None, [tabs] + nav_btns)
+        nav["beranda"].click(lambda: go("beranda"), None, [tabs] + nav_btns,
+                             js="() => { try { history.replaceState(null, '', '#beranda'); window.scrollTo({ top: 0, behavior: 'smooth' }); } catch(e) {} }")
+        nav["tanya"].click(lambda: go("tanya"), None, [tabs] + nav_btns,
+                           js="() => { try { history.replaceState(null, '', '#tanya'); window.scrollTo(0, 0); } catch(e) {} }")
+        nav["tentang"].click(lambda: go("tentang"), None, [tabs] + nav_btns,
+                             js="() => { try { history.replaceState(null, '', '#tentang'); window.scrollTo(0, 0); } catch(e) {} }")
+
+        chat_nav["beranda"].click(lambda: go("beranda"), None, [tabs] + nav_btns,
+                                  js="() => { try { history.replaceState(null, '', '#beranda'); window.scrollTo(0, 0); } catch(e) {} }")
+        chat_nav["tanya"].click(lambda: go("tanya"), None, [tabs] + nav_btns,
+                                js="() => { try { history.replaceState(null, '', '#tanya'); window.scrollTo(0, 0); } catch(e) {} }")
+        chat_nav["tentang"].click(lambda: go("tentang"), None, [tabs] + nav_btns,
+                                  js="() => { try { history.replaceState(null, '', '#tentang'); window.scrollTo(0, 0); } catch(e) {} }")
 
         # ---------------- tanya (pipeline sama: answer())
         pending = gr.State("")
-        cur_id = gr.State("")                                   # id percakapan yang sedang aktif
-        del_armed = gr.State(0.0)                               # 0 = tidak menunggu konfirmasi; selain itu = waktu klik pertama
+        cur_id = gr.State("")
+        cur_src_count = gr.State(0)
         saved = gr.BrowserState([], storage_key="chatbot_hukum_riwayat",
-                                secret=os.getenv("BROWSER_STATE_SECRET", "chatbot-hukum-uas-nlp-riwayat"))  # kunci tetap: riwayat tetap terbaca setelah app di-restart
+                                secret=os.getenv("BROWSER_STATE_SECRET", "chatbot-hukum-uas-nlp-riwayat"))
         inputs = [pending, model, method, rewriter, top_k, prompt, chat]
-        outputs = [chat, src, info, table, sources_acc]
-        busy = lambda: gr.update(interactive=False, value="Mencari jawaban…")
-        idle = lambda: gr.update(interactive=True, value="Kirim pertanyaan")
+        outputs = [chat, src, info, detail_table, cur_src_count, q]
+        busy = lambda: (gr.update(visible=False), gr.update(visible=True))
+        idle = lambda: (gr.update(visible=True), gr.update(visible=False))
 
-        def save_and_list(history, cid, s, query):
-            s, cid, _ = save_chat(history, cid, s)
-            upd, msg = _hist_update(s, query, value=cid or None)
+        def save_and_list(history, cid, s, s_html, s_cnt):
+            s, cid, _ = save_chat(history, cid, s, s_html, s_cnt)
+            upd, msg = _hist_update(s, "", value=cid or None)
             return s, cid, upd, msg
 
+        gen_events = []
+
         def ask_chain(event):
-            return (event.then(busy, None, btn)
-                    .then(add_user_turn, [q, chat], [chat, q, pending], show_progress="hidden")
-                    .then(answer_in_chat, inputs, outputs, show_progress="hidden")
-                    .then(idle, None, btn)
-                    .then(save_and_list, [chat, cur_id, saved, search], [saved, cur_id, hist, hist_info], show_progress="hidden"))
+            ev = (event.then(busy, None, [btn, stop_btn])
+                  .then(add_user_turn, [q, chat], [chat, q, pending], show_progress="hidden")
+                  .then(answer_in_chat, inputs, outputs, show_progress="hidden"))
+            gen_events.append(ev)
+            return (ev.then(idle, None, [btn, stop_btn])
+                    .then(save_and_list, [chat, cur_id, saved, src, cur_src_count],
+                          [saved, cur_id, hist, hist_info], show_progress="hidden"))
 
         ask_chain(btn.click(lambda: None, None, None))
         ask_chain(q.submit(lambda: None, None, None))
-        for b, text in zip(chips, EXAMPLES):
-            b.click(lambda t=text: t, None, q)
 
-        # pertanyaan dari beranda (kotak tanya atau kartu topik): pindah ke halaman Tanya lalu jalankan pipeline yang sama
-        def route(text):
-            return [text] + go("tanya")
-
-        ask_chain(hbtn.click(route, [hq], [q, tabs] + nav_btns))
-        ask_chain(hq.submit(route, [hq], [q, tabs] + nav_btns))
+        hero_go_btn.click(lambda: go("tanya"), None, [tabs] + nav_btns,
+                          js="() => { try { history.replaceState(null, '', '#tanya'); window.scrollTo(0, 0); } catch(e) {} }")
+        open_chat_btn.click(lambda: go("tanya"), None, [tabs] + nav_btns,
+                            js="() => { try { history.replaceState(null, '', '#tanya'); window.scrollTo(0, 0); } catch(e) {} }")
         for b, (_, text) in zip(topic_btns, TOPICS):
-            ask_chain(b.click(lambda t=text: route(t), None, [q, tabs] + nav_btns))
-        hhow.click(lambda: go("cara"), None, [tabs] + nav_btns)
-        hask2.click(lambda: go("tanya"), None, [tabs] + nav_btns)
+            ask_chain(b.click(lambda t=text: [t] + go("tanya"), None, [q, tabs] + nav_btns,
+                              js="() => { try { history.replaceState(null, '', '#tanya'); window.scrollTo(0, 0); } catch(e) {} }"))
 
-        # sidebar riwayat
-        side_toggle.click(None, None, None, js=TOGGLE_SIDE_JS)
-        side_close.click(None, None, None, js=TOGGLE_SIDE_JS)
+        # Batalkan proses generasi yang sedang berjalan
+        def cancel_gen(history):
+            history = list(history or [])
+            if history and _msg_role(history[-1]) == "assistant" and ("Sedang mencari" in _msg_text(history[-1])):
+                history[-1] = {"role": "assistant", "content": _label("Pencarian dibatalkan", "warn") + "\n\nAnda dapat mengirim pertanyaan lain kapan saja."}
+            return history, gr.update(visible=True), gr.update(visible=False)
 
-        def new_conversation(history, cid, s, query):
-            s, _, _ = save_chat(history, cid, s)                 # simpan yang lama dulu
-            upd, msg = _hist_update(s, query, value=None)
-            return (s, "", upd, msg, "", [], SOURCES_EMPTY, "", None,
-                    gr.update(label="Artikel rujukan", open=False))
+        stop_btn.click(cancel_gen, [chat], [chat, btn, stop_btn], cancels=gen_events)
 
-        (new_chat.click(new_conversation, [chat, cur_id, saved, search],
-                        [saved, cur_id, hist, hist_info, q, chat, src, info, table, sources_acc], show_progress="hidden")
+        # sidebar riwayat ditangani langsung oleh listener JS instan di FORCE_LIGHT_JS
+
+        def new_conversation(history, cid, s, s_html, s_cnt):
+            s, _, _ = save_chat(history, cid, s, s_html, s_cnt)
+            upd, msg = _hist_update(s, "", value=None)
+            return s, "", upd, msg, "", [], SOURCES_EMPTY, 0, "", "<p class='refs-empty'>Belum ada detail pencarian.</p>"
+
+        (new_chat.click(new_conversation, [chat, cur_id, saved, src, cur_src_count],
+                        [saved, cur_id, hist, hist_info, q, chat, src, cur_src_count, info, detail_table],
+                        show_progress="hidden")
                  .then(None, None, None, js=CLOSE_SIDE_MOBILE_JS))
-        def _search(qq, s, cid):
-            upd, msg = _hist_update(s, qq, value=cid or None)
-            return upd, msg
 
-        search.change(_search, [search, saved, cur_id], [hist, hist_info], show_progress="hidden", trigger_mode="always_last")
-        (hist.input(open_chat, [hist, saved], [chat, cur_id, src, sources_acc], show_progress="hidden")
+        (hist.input(open_chat, [hist, saved], [chat, cur_id, src, cur_src_count], show_progress="hidden")
              .then(None, None, None, js=CLOSE_SIDE_MOBILE_JS))
 
-        CLEAR_WINDOW = 8.0
-        def clear_all(armed_at):
-            now = time.time()
-            if not armed_at or now - float(armed_at) > CLEAR_WINDOW:
-                gr.Warning("Klik sekali lagi dalam 8 detik untuk menghapus semua riwayat.")
-                return (gr.update(), gr.update(), gr.update(), gr.update(), gr.update(), gr.update(),
-                        gr.update(), now, gr.update(value="Yakin? Klik lagi"), gr.update())
-            upd, msg = _hist_update([], "")
-            return ([], upd, msg, "", [], "", SOURCES_EMPTY, 0.0,
-                    gr.update(value="Hapus semua riwayat"),
-                    gr.update(label="Artikel rujukan", open=False))
+        def delete_by_id(target_cid, cid, s):
+            target_cid = (target_cid or "").strip()
+            s = [c for c in (s or []) if c.get("id") != target_cid]
+            next_cid = "" if target_cid == cid else cid
+            upd, msg = _hist_update(s, "", value=next_cid or None)
+            if target_cid == cid:
+                return s, "", upd, msg, [], SOURCES_EMPTY, 0
+            return s, next_cid, upd, msg, gr.update(), gr.update(), gr.update()
 
-        del_hist.click(clear_all, [del_armed],
-                       [saved, hist, hist_info, search, chat, cur_id, src, del_armed, del_hist, sources_acc])
+        del_trigger.click(delete_by_id, [del_target, cur_id, saved],
+                          [saved, cur_id, hist, hist_info, chat, src, cur_src_count], show_progress="hidden")
 
         def _load_hist(s):
             print(f"[riwayat] dimuat saat halaman dibuka: {len(s or [])} percakapan", flush=True)
@@ -1256,5 +2216,5 @@ if __name__ == "__main__":
           + ("Kunci API terdeteksi." if rag_core.get_api_key() else "Kunci API BELUM di-set: mode cari artikel saja."))
     build_ui().queue(default_concurrency_limit=2).launch(
         share=args.share, server_port=args.port, css=CSS, js=FORCE_LIGHT_JS, head=FONTS_HEAD,
-        theme=gr.themes.Default(font=["Public Sans", "system-ui", "sans-serif"]),
+        theme=gr.themes.Default(font=["Plus Jakarta Sans", "system-ui", "sans-serif"]),
     )
