@@ -18,3 +18,16 @@ env/
 .env
 
 dataset_clean.json
+
+# Agent skills, design audits & unused drafts
+.agents/
+.opencode/
+.hallmark/
+.impeccable/
+skills-lock.json
+ANTI-SLOP.md
+DESIGN.md
+PRODUCT.md
+docs/
+assets/
+
