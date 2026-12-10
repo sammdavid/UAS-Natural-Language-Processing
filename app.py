@@ -39,8 +39,9 @@ MODEL_CHOICES = [
     "openai/gpt-6-luna",
 ]
 METHODS = {
-    "Gabungan makna + kata kunci (hybrid, default)": "hybrid",
-    "Kemiripan makna saja (dense, e5)": "dense",
+    # E5 menjadi default karena paling akurat pada uji berredaksi baru (R@1 0,65 vs hybrid 0,52).
+    "Kemiripan makna (e5, default)": "dense",
+    "Gabungan makna + kata kunci (hybrid)": "hybrid",
     "Kecocokan kata kunci saja (BM25)": "bm25",
 }
 PROMPTS = {
@@ -1593,12 +1594,13 @@ DATASET_METODOLOGI_HTML = """
       <div class="asym-left">
         <h2 id="sumber-metodologi-h">Sumber Dataset &amp; Metodologi</h2>
         <p class="method-left-intro">Asas memadukan korpus tanya-jawab hukum Indonesia yang terkurasi dengan pencarian hibrida agar setiap jawaban dapat diverifikasi langsung ke sumber aslinya.</p>
-        <p class="eval-inline">Evaluasi retrieval: <span>Hit@3 90,0% · MRR 0,815</span></p>
+        <p class="eval-inline">Evaluasi retrieval (E5, dipakai aplikasi): <span>R@1 0,65 · MRR 0,732</span></p>
+<p class="eval-inline">Hybrid E5 + BM25 pada uji yang sama: <span>R@1 0,52 · MRR 0,602</span></p>
       </div>
       <div class="asym-right method-stack">
         <div class="ruled-block">
           <h3>Sumber Dataset</h3>
-          <p>Menggunakan korpus publik <code>biznetgio/indonesia-law-qa-embeddings</code> berisi 7.172 artikel tanya-jawab Klinik Hukumonline yang mencakup enam ranah utama (ketenagakerjaan, pertanahan, keluarga, konsumen, pidana, dan utang piutang), dengan pembaruan data terakhir pada 6 Agustus 2024.</p>
+          <p>Menggunakan korpus publik <code>biznetgio/indonesia-law-qa-embeddings</code> berisi 7.172 artikel tanya-jawab Klinik Hukumonline yang mencakup 15 bidang hukum, terbanyak pidana serta perusahaan, bisnis, dan investasi (masing-masing sekitar 16%), disusul ketenagakerjaan (12,4%), dengan pembaruan data terakhir pada 6 Agustus 2024.</p>
         </div>
         <div class="ruled-block">
           <h3>Metodologi</h3>
@@ -1608,8 +1610,8 @@ DATASET_METODOLOGI_HTML = """
               <p>Membangun indeks padat FAISS (<code>multilingual-e5-large</code>) untuk kemiripan makna sekaligus indeks jarang BM25 untuk istilah hukum yang tepat.</p>
             </div>
             <div class="method-col">
-              <h4>2. Hybrid Retrieval</h4>
-              <p>Menulis ulang pertanyaan ke bahasa baku via LLM, lalu menjalankan pencarian paralel FAISS dan BM25 yang digabung lewat RRF (<code>k=60</code>) untuk memilih Top-3 artikel.</p>
+              <h4>2. Pencarian Makna</h4>
+              <p>Menulis ulang pertanyaan ke bahasa baku via LLM, lalu mencari Top-3 artikel dengan kemiripan makna <code>multilingual-e5-large</code>. Hybrid FAISS + BM25 (RRF, <code>k=60</code>) tetap tersedia sebagai pembanding.</p>
             </div>
             <div class="method-col">
               <h4>3. Generation</h4>
@@ -1694,7 +1696,7 @@ TENTANG_HTML = """
 <section class="about-hero-bleed" aria-labelledby="about-h">
   <div class="band-inner about-hero-inner">
     <h1 id="about-h">Tentang &amp; Evaluasi</h1>
-    <p class="about-hero-lead">Dokumentasi arsitektur RAG Asas, keputusan model dan pengindeksan, hasil eksperimen Progress 1–2, serta profil tim penyusun dari Teknologi Sains Data, Universitas Airlangga.</p>
+    <p class="about-hero-lead">Dokumentasi arsitektur RAG Asas, keputusan model dan pengindeksan, hasil eksperimen akhir, serta profil tim penyusun dari Teknologi Sains Data, Universitas Airlangga.</p>
   </div>
 </section>
 
@@ -1733,16 +1735,16 @@ TENTANG_HTML = """
         <div><p class="alt-row-desc">Pertanyaan berbahasa kasual ditulis ulang oleh LLM menjadi 3–8 kata kunci hukum baku agar lebih selaras dengan istilah perundang-undangan di korpus (dapat diaktifkan atau dimatikan saat pengujian).</p></div>
       </div>
       <div class="alt-row">
-        <div><p class="alt-row-desc">Indeks padat <code>FAISS IndexFlatIP</code> dibangun dengan <code>intfloat/multilingual-e5-large</code> (prefiks <code>query:</code>/<code>passage:</code>; peringkat #1 benchmark Lazarus NLP: MIRACL nDCG@10 76,16%, TyDiQA 97,44%) dan dipasangkan dengan <code>BM25Okapi</code> agar nomor pasal/UU eksak tetap tertangkap.</p></div>
         <div><h3 class="alt-row-title"><span class="alt-row-num">02 ·</span> Dual Indexing — FAISS <code>multilingual-e5-large</code> + <code>BM25Okapi</code></h3></div>
+        <div><p class="alt-row-desc">Indeks padat <code>FAISS IndexFlatIP</code> dibangun dengan <code>intfloat/multilingual-e5-large</code> (prefiks <code>query:</code>/<code>passage:</code>) dan dipasangkan dengan <code>BM25Okapi</code> untuk mode hybrid pembanding yang menangkap kecocokan kata persis, seperti nomor pasal/UU.</p></div>
       </div>
       <div class="alt-row">
-        <div><h3 class="alt-row-title"><span class="alt-row-num">03 ·</span> Hybrid Retrieval — Reciprocal Rank Fusion (<code>k=60</code>)</h3></div>
-        <div><p class="alt-row-desc">Pencarian semantik FAISS dan leksikal BM25 dijalankan paralel lalu digabung lewat <em>Reciprocal Rank Fusion</em> (<code>1 / (60 + rank)</code>) tanpa pelatihan ulang pembobot untuk memilih Top-3 artikel rujukan.</p></div>
+        <div><h3 class="alt-row-title"><span class="alt-row-num">03 ·</span> Retrieval — E5 sebagai default, Hybrid RRF sebagai pembanding</h3></div>
+        <div><p class="alt-row-desc">Top-3 artikel rujukan dipilih dengan kemiripan makna FAISS + E5. Awalnya Asas memakai hybrid, yaitu FAISS dan BM25 yang digabung lewat <em>Reciprocal Rank Fusion</em> (<code>1 / (60 + rank)</code>). Pada uji berredaksi baru, E5 saja ternyata lebih akurat (R@1 0,65 vs 0,52, uji McNemar p = 0,019) karena BM25 kadang menarik artikel yang keliru, sehingga E5 dijadikan default. Hybrid tetap tersedia sebagai pembanding, dengan BM25 yang kini mengabaikan dokumen berskor nol.</p></div>
       </div>
       <div class="alt-row">
-        <div><p class="alt-row-desc">Konteks gabungan <code>title + summarize + answer[:1500] + source</code> dari Top-3 artikel dikirim ke LLM via OpenRouter (<code>temperature=0.2</code>) dengan <em>system prompt</em> ketat agar hanya menjawab dari sumber yang ditemukan serta menyertakan tautan aslinya.</p></div>
         <div><h3 class="alt-row-title"><span class="alt-row-num">04 ·</span> Grounded Generation — Penyusunan Jawaban &amp; Tautan Rujukan</h3></div>
+        <div><p class="alt-row-desc">Konteks gabungan <code>title + summarize + answer[:1500] + source</code> dari Top-3 artikel dikirim ke LLM via OpenRouter (<code>temperature=0.2</code>) dengan <em>system prompt</em> ketat agar hanya menjawab dari sumber yang ditemukan serta menyertakan tautan aslinya.</p></div>
       </div>
     </div>
   </div>
@@ -1754,40 +1756,43 @@ EVAL_HTML = f"""
   <div class="band-inner">
     <div class="band-sec-head">
       <h2 id="eval-h">Evaluasi &amp; Eksperimen</h2>
-      <p class="band-sec-sub">Pengujian bertahap: tolok ukur retrieval dasar (Progress 1), uji panjang kueri dan guardrail anti-halusinasi (Progress 2), serta evaluasi generasi multi-LLM.</p>
+      <p class="band-sec-sub">Hasil eksperimen akhir: tujuh metode retrieval pada 100 pertanyaan berredaksi baru dan 40 kueri parafrase, serta uji 135 pertanyaan di dalam dan di luar cakupan dataset.</p>
     </div>
     <div class="eval-alt-list">
       <div class="eval-alt-row">
         <div class="table-scroll">
           <table>
-            <thead><tr><th>Metode pencarian</th><th>Hit@1</th><th>Hit@3</th><th>MRR</th></tr></thead>
+            <thead><tr><th>Metode pencarian</th><th>Jenis</th><th>R@1</th><th>R@3</th><th>MRR@10</th></tr></thead>
             <tbody>
-              <tr><td>E5-Large (FAISS)</td><td class="num">65,0%</td><td class="num">90,0%</td><td class="num">0,772</td></tr>
-              <tr><td>BM25</td><td class="num">50,0%</td><td class="num">80,0%</td><td class="num">0,669</td></tr>
-              <tr><td><strong>Hybrid RRF</strong></td><td class="num"><strong>72,5%</strong></td><td class="num"><strong>90,0%</strong></td><td class="num"><strong>0,815</strong></td></tr>
+              <tr><td>BM25Okapi</td><td>Leksikal</td><td class="num">0,31</td><td class="num">0,49</td><td class="num">0,410</td></tr>
+              <tr><td>BM25Plus</td><td>Leksikal</td><td class="num">0,33</td><td class="num">0,48</td><td class="num">0,423</td></tr>
+              <tr><td>TF-IDF (1–2 gram)</td><td>Leksikal</td><td class="num">0,17</td><td class="num">0,38</td><td class="num">0,295</td></tr>
+              <tr><td><strong>E5-large (FAISS)</strong></td><td>Dense</td><td class="num"><strong>0,65</strong></td><td class="num">0,79</td><td class="num"><strong>0,732</strong></td></tr>
+              <tr><td>MPNet multilingual</td><td>Dense</td><td class="num">0,41</td><td class="num">0,55</td><td class="num">0,509</td></tr>
+              <tr><td>Hybrid RRF (E5 + BM25)</td><td>Hybrid</td><td class="num">0,52</td><td class="num">0,63</td><td class="num">0,602</td></tr>
+              <tr><td>Hybrid RRF + reranker</td><td>Hybrid</td><td class="num">0,63</td><td class="num"><strong>0,80</strong></td><td class="num">0,723</td></tr>
             </tbody>
           </table>
         </div>
         <div class="eval-alt-copy">
-          <h3>Progress 1 · 40 Pertanyaan: Tolok Ukur Retrieval Dasar</h3>
-          <p>Hybrid RRF unggul pada Hit@1 (<code>72,5%</code>) dan MRR (<code>0,815</code>) karena memadukan pemahaman makna parafrase dari <code>multilingual-e5-large</code> dengan kecocokan istilah hukum presisi dari <code>BM25</code>. Uji awal 40 soal menggunakan kecocokan kata kunci judul artikel.</p>
+          <h3>Tujuh Metode Retrieval · 100 Pertanyaan Redaksi Baru</h3>
+          <p>Pertanyaan uji ditulis ulang tanpa frasa yang sama dengan teks indeks. Pada set lama yang disalin dari dataset, semua metode tampak hampir sempurna (E5 R@1 <code>0,97</code>) karena sistem menemukan teksnya sendiri. Dengan redaksi baru, <code>multilingual-e5-large</code> terbaik (R@1 <code>0,65</code>), sedangkan Hybrid RRF justru signifikan lebih rendah (R@1 <code>0,52</code>, uji McNemar p = 0,019) karena BM25 menarik artikel yang keliru. Reranker memulihkan kinerja, tetapi dengan latensi sekitar enam kali lipat.</p>
         </div>
       </div>
 
       <div class="eval-alt-row is-flipped">
         <div class="eval-alt-copy">
-          <h3>Progress 2 · 100 Pertanyaan: Eksperimen Panjang Pertanyaan</h3>
-          <p>Pada 100 soal uji (50 pendek, 50 panjang), kueri pendek yang diringkas (<code>n=32</code>) membuat performa <code>BM25</code> turun ke R@1 <code>0,62</code> (MRR@10 <code>0,730</code>), sementara Dense E5 tetap sangat stabil (R@1 <code>0,94</code>, MRR@10 <code>0,969</code>). Pada pertanyaan panjang (<code>n=50</code>), ketiga metode mencapai R@1 <code>1,00</code>.</p>
+          <h3>40 Kueri Parafrase · Label Relevansi Manual</h3>
+          <p>Penilaian lama berbasis kata kunci judul membuat Hybrid tampak terbaik (Hit@1 <code>72,5%</code>), padahal label kata kunci hanya sesuai dengan penilaian manual pada <code>62,8%</code> dari 701 pasangan kueri–artikel. Dengan label manual, E5 menempatkan artikel relevan di lima teratas untuk 39 dari 40 kueri, jauh di atas Hybrid.</p>
         </div>
         <div class="table-scroll">
           <table>
-            <thead><tr><th>Kelompok uji</th><th>Metode</th><th>n</th><th>R@1</th><th>R@3</th><th>MRR@10</th></tr></thead>
+            <thead><tr><th>Metode</th><th>Hit@1</th><th>Hit@3</th><th>Hit@5</th><th>MRR@5</th></tr></thead>
             <tbody>
-              <tr><td>Pendek diringkas</td><td>BM25</td><td class="num">32</td><td class="num">0,62</td><td class="num">0,84</td><td class="num">0,730</td></tr>
-              <tr><td>Pendek diringkas</td><td>Dense (E5+FAISS)</td><td class="num">32</td><td class="num">0,94</td><td class="num">1,00</td><td class="num">0,969</td></tr>
-              <tr><td>Pendek diringkas</td><td>Hybrid (RRF)</td><td class="num">32</td><td class="num">0,81</td><td class="num">0,94</td><td class="num">0,874</td></tr>
-              <tr><td>Pendek asli</td><td>Hybrid (RRF)</td><td class="num">18</td><td class="num">1,00</td><td class="num">1,00</td><td class="num">1,000</td></tr>
-              <tr><td>Panjang</td><td>BM25 / Dense / Hybrid</td><td class="num">50</td><td class="num">1,00</td><td class="num">1,00</td><td class="num">1,000</td></tr>
+              <tr><td>BM25Okapi</td><td class="num">0,225</td><td class="num">0,425</td><td class="num">0,550</td><td class="num">0,334</td></tr>
+              <tr><td><strong>E5-large</strong></td><td class="num">0,500</td><td class="num"><strong>0,750</strong></td><td class="num"><strong>0,975</strong></td><td class="num">0,650</td></tr>
+              <tr><td>Hybrid RRF</td><td class="num">0,500</td><td class="num">0,625</td><td class="num">0,775</td><td class="num">0,590</td></tr>
+              <tr><td>Hybrid + reranker</td><td class="num"><strong>0,525</strong></td><td class="num"><strong>0,750</strong></td><td class="num">0,925</td><td class="num"><strong>0,658</strong></td></tr>
             </tbody>
           </table>
         </div>
@@ -1796,24 +1801,17 @@ EVAL_HTML = f"""
       <div class="eval-alt-row">
         <div class="table-scroll">
           <table>
-            <thead><tr><th>Pengujian Progress 2</th><th>Ukuran / Cakupan</th><th>Hasil &amp; Status</th></tr></thead>
+            <thead><tr><th>Kelompok (40 soal uji)</th><th>Terdeteksi ada di dataset</th><th>Berdasar dokumen</th><th>Menolak jujur</th><th>Halusinasi</th></tr></thead>
             <tbody>
-              <tr>
-                <td>Uji guardrail anti-halusinasi (15 soal)</td>
-                <td>Ambang relevansi <code>0,815</code>, 5 artikel / 6 potongan, cek klaim otomatis</td>
-                <td class="status-cell">Halusinasi turun 14/15 → 3/15 · Non-hukum 5/5 ditolak jujur</td>
-              </tr>
-              <tr>
-                <td>Evaluasi generasi multi-LLM (40 soal)</td>
-                <td>Gemma, Qwen, Luna (<code>sacreBLEU</code>, <code>ROUGE-1/2/L</code>, <code>BERTScore</code> + rubrik 1–5)</td>
-                <td class="status-cell"><span class="status-tag">Siap dijalankan</span></td>
-              </tr>
+              <tr><td>A · hukum, ada di korpus</td><td class="num">26</td><td class="num"><strong>27</strong></td><td class="num">6</td><td class="num">7</td></tr>
+              <tr><td>B · hukum, di luar korpus</td><td class="num">0</td><td class="num">0</td><td class="num"><strong>35</strong></td><td class="num">5</td></tr>
+              <tr><td>C · bukan hukum</td><td class="num">0</td><td class="num">0</td><td class="num"><strong>30</strong></td><td class="num">10</td></tr>
             </tbody>
           </table>
         </div>
         <div class="eval-alt-copy">
-          <h3>Progress 2 · Guardrail &amp; LLM: Anti-Halusinasi &amp; Evaluasi Generasi</h3>
-          <p>Penambahan ambang relevansi <code>0,815</code> dan verifikasi klaim menekan halusinasi dari <code>14/15</code> menjadi <code>3/15</code> sekaligus menolak <code>5/5</code> pertanyaan non-hukum. Evaluasi generasi multi-LLM tetap didampingi rubrik manual 1–5 karena <code>BLEU</code>/<code>ROUGE</code>/<code>BERTScore</code> hanya mengukur kemiripan teks.</p>
+          <h3>Pertanyaan di Luar Dataset · 120 Soal Uji</h3>
+          <p>Skor kemiripan <code>multilingual-e5-large</code> membedakan pertanyaan yang ada dan tidak ada di dataset dengan ROC-AUC <code>0,911</code>; batas <code>0,8675</code> dari 15 soal pengembangan menandai seluruh 80 soal kelompok B dan C sebagai di luar dataset. Halusinasi paling sering muncul ketika artikel yang benar tidak terambil, dan seandainya soal di bawah batas ditolak, 21 dari 22 halusinasi tidak akan muncul. Uji ini memakai LLM terbuka Qwen2.5-3B dengan alur hybrid sebelum perbaikan BM25. LLM-juri dengan model yang sama hanya lemah kesepakatannya dengan label pemeriksaan (kappa <code>0,25</code>).</p>
         </div>
       </div>
     </div>
