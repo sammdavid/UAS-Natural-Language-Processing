@@ -1783,16 +1783,16 @@ EVAL_HTML = f"""
       <div class="eval-alt-row is-flipped">
         <div class="eval-alt-copy">
           <h3>40 Kueri Parafrase · Label Relevansi Manual</h3>
-          <p>Penilaian lama berbasis kata kunci judul membuat Hybrid tampak terbaik (Hit@1 <code>72,5%</code>), padahal label kata kunci hanya sesuai dengan penilaian manual pada <code>62,8%</code> dari 701 pasangan kueri–artikel. Dengan label manual, E5 menempatkan artikel relevan di lima teratas untuk 39 dari 40 kueri, jauh di atas Hybrid.</p>
+          <p>Penilaian lama berbasis kata kunci judul membuat Hybrid tampak terbaik (Hit@1 <code>72,5%</code>), padahal label kata kunci hanya sesuai dengan penilaian manual pada <code>62,9%</code> dari 701 pasangan kueri–artikel. Dengan label manual, Hybrid hanya unggul tipis pada Hit@1 (selisih dua kueri), sedangkan E5 menempatkan artikel relevan di lima teratas untuk 39 dari 40 kueri, jauh di atas Hybrid (33 dari 40).</p>
         </div>
         <div class="table-scroll">
           <table>
             <thead><tr><th>Metode</th><th>Hit@1</th><th>Hit@3</th><th>Hit@5</th><th>MRR@5</th></tr></thead>
             <tbody>
-              <tr><td>BM25Okapi</td><td class="num">0,225</td><td class="num">0,425</td><td class="num">0,550</td><td class="num">0,334</td></tr>
-              <tr><td><strong>E5-large</strong></td><td class="num">0,500</td><td class="num"><strong>0,750</strong></td><td class="num"><strong>0,975</strong></td><td class="num">0,650</td></tr>
-              <tr><td>Hybrid RRF</td><td class="num">0,500</td><td class="num">0,625</td><td class="num">0,775</td><td class="num">0,590</td></tr>
-              <tr><td>Hybrid + reranker</td><td class="num"><strong>0,525</strong></td><td class="num"><strong>0,750</strong></td><td class="num">0,925</td><td class="num"><strong>0,658</strong></td></tr>
+              <tr><td>BM25Okapi</td><td class="num">0,250</td><td class="num">0,500</td><td class="num">0,625</td><td class="num">0,384</td></tr>
+              <tr><td><strong>E5-large</strong></td><td class="num">0,525</td><td class="num">0,750</td><td class="num"><strong>0,975</strong></td><td class="num">0,667</td></tr>
+              <tr><td>Hybrid RRF</td><td class="num">0,575</td><td class="num">0,725</td><td class="num">0,825</td><td class="num">0,665</td></tr>
+              <tr><td>Hybrid + reranker</td><td class="num"><strong>0,600</strong></td><td class="num"><strong>0,825</strong></td><td class="num">0,950</td><td class="num"><strong>0,723</strong></td></tr>
             </tbody>
           </table>
         </div>
