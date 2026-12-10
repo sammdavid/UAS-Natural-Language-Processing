@@ -27,6 +27,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -160,8 +161,13 @@ def dense_ranking(query: str, n: int) -> tuple[list[int], list[float]]:
 
 def sparse_ranking(query: str, n: int) -> tuple[list[int], list[float]]:
     res = load_resources(load_embedder=False)
-    scores = res.bm25_index.get_scores(query.lower().split())
-    ids = np.argsort(scores)[::-1][:n].tolist()
+    scores = np.asarray(res.bm25_index.get_scores(query.lower().split()), dtype=float)
+    # Dokumen berskor 0 tidak memuat satu pun kata kueri, jadi bukan hasil retrieval.
+    # Tanpa filter ini, kueri tanpa kecocokan (mis. rewrite "kata-kata-dengan-tanda-hubung")
+    # membuat np.argsort mengangkat dokumen terakhir indeks ke peringkat 1 BM25.
+    ids = np.flatnonzero(scores > 0)
+    # Urutan deterministik: skor tertinggi, lalu indeks dokumen terkecil (sama dengan notebook retrieval).
+    ids = ids[np.lexsort((ids, -scores[ids]))][:n].tolist()
     return ids, [float(scores[i]) for i in ids]
 
 
@@ -201,7 +207,7 @@ def search(query: str, method: str = "hybrid", top_k: int = 3) -> list[dict]:
         return hybrid_search(query, top_k=top_k)
     if method == "dense":
         ids, sc = dense_ranking(query, top_k)
-        return [_pack(d, dense_score=round(s, 5)) for d, s in zip(ids, sc)]
+        return [_pack(d, dense_score=round(s, 5), dense_rank=i + 1) for i, (d, s) in enumerate(zip(ids, sc))]
     if method in ("bm25", "sparse"):
         ids, sc = sparse_ranking(query, top_k)
         return [_pack(d, bm25_score=round(s, 4)) for d, s in zip(ids, sc)]
@@ -424,7 +430,9 @@ def rag_chat(
     if use_query_rewriter:
         t0 = time.time()
         rewritten_text = rewrite_query(user_question, model=rewriter_model or model)
-        search_query = rewritten_text
+        # LLM kecil kadang menulis kata kunci bergaya slug ("perubahan-logo-anggaran-dasar").
+        # Tanda hubung/garis bawah diganti spasi agar BM25 dan e5 membaca kata-katanya.
+        search_query = re.sub(r"[-_]+", " ", rewritten_text).strip()
         timing["rewriter"] = time.time() - t0
 
     t0 = time.time()
